@@ -83,12 +83,37 @@ class CameraBuildTests(unittest.TestCase):
         )
         env = dict(self.env, **{"BASE_DIR": str(self.base), "BUILD_DIR": str(self.base / "build"),
                           "TARGET_DIR": str(self.target), "STAGING_DIR": str(self.base / "staging")})
-        result = subprocess.run(["bash", str(REPO_ROOT / BOARD / "post-build.sh"), str(self.target)],
-                                env=env, capture_output=True, text=True, timeout=10)
+        mock_git = self.root / "tools/git"
+        mock_git.write_text(
+            '#!/bin/bash\n'
+            'case "$3" in\n'
+            '    rev-parse) echo abc1234 ;;\n'
+            '    describe) echo different-tag ;;\n'
+            '    *) exit 1 ;;\n'
+            'esac\n'
+        )
+        mock_git.chmod(0o755)
+        env["PATH"] = str(mock_git.parent) + os.pathsep + env["PATH"]
+        version_source = self.root / "VERSION"
+        command = ["bash", str(REPO_ROOT / BOARD / "post-build.sh"), str(self.target)]
+        embedded_version = self.target / "etc/version/release_version"
+        for invalid in (None, "", "brand/v9.8.7\n", "v9.8.7\nv9.8.8\n"):
+            with self.subTest(version=invalid):
+                if invalid is not None:
+                    version_source.write_text(invalid)
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"Error: {version_source} must contain a version", result.stderr)
+                self.assertFalse(embedded_version.exists())
+
+        version_source.write_text("v9.8.7\n")
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(overlay_version.read_text(), "sdk:unchanged-source\n")
-        version = (self.target / "etc/version/release_version").read_text()
-        self.assertRegex(version, r"^sdk:v0\.0\.0-\d{8}-\d{6}-unknown-nncase0\.0\.0\nCONF:")
+        sdk_line, profile_line = embedded_version.read_text().splitlines()
+        self.assertRegex(sdk_line, r"^sdk:v9\.8\.7-\d{8}-\d{6}-abc1234-nncase0\.0\.0$")
+        self.assertEqual(profile_line, f"CONF:{PROFILE.removesuffix('_defconfig')}")
+        self.assertIn(sdk_line, result.stdout.splitlines())
 
     def test_post_image_uses_canonical_logo_and_reports_generation_failure(self):
         (self.target / "etc/version/release_version").write_text(

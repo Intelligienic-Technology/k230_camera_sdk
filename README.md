@@ -1,6 +1,6 @@
 # Intelligienic K230 USB Camera
 
-Intelligienic release: **v0.1.00**.
+Intelligienic release: **v0.3.01**.
 
 This application turns the **CM-K230 Base Board with eMMC** into a USB UVC camera, with optional LCD preview. The SDK packages Debian 13 and Ubuntu 24.04 runtime images with sensor-specific VVCAM settings, FFmpeg, and the `k230-camera` application.
 

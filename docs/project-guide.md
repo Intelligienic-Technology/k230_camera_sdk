@@ -123,7 +123,11 @@ rebuild procedure when its inputs change.
 Canonical image files remain `sysimage-sdcard.img.gz`, `debian.img.gz`, and
 `ubuntu.img.gz` under the selected profile's `images/` directory. Camera-profile
 versioned aliases use `<profile-without-_defconfig>_<distribution>_<sdk-version>.img.gz`,
-with `linux` for the base image.
+with `linux` for the base image. The SDK version starts with the repository's
+`VERSION` and includes the build timestamp, short Git commit, and nncase
+version. The build log and the Debian and Ubuntu login banners show the same
+`sdk:` line. `VERSION` must contain a nonempty value made up of letters,
+digits, dots, underscores, or hyphens.
 
 Packaging consumes existing artifacts and does not compile changes or detect
 stale artwork. Each release checkout has its own output tree; preserve finished

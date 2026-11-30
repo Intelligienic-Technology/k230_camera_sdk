@@ -69,19 +69,23 @@ gen_version()
 # Shared-profile metadata stays in the build tree and contains no host identity.
 gen_camera_version()
 {
-	local commitid last_tag nncase_ver="0.0.0" sdk_ver
+	local commitid release_version nncase_ver="0.0.0" sdk_ver
 	local nncase_ver_file="${BASE_DIR}/build/libnncase/nncase/include/nncase/version.h"
+	if ! release_version=$(cat "$K230_SDK_ROOT/VERSION" 2>/dev/null) ||
+		[[ ! "$release_version" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+		printf 'Error: %s must contain a version using only letters, digits, dots, underscores, or hyphens\n' \
+			"$K230_SDK_ROOT/VERSION" >&2
+		return 1
+	fi
 	commitid=$(git -C "$K230_SDK_ROOT" rev-parse --short HEAD 2>/dev/null) || commitid=unknown
-	last_tag=$(git -C "$K230_SDK_ROOT" describe --tags --abbrev=0 2>/dev/null) || last_tag=v0.0.0
-	# Keep artifact names safe even when a repository tag contains slashes.
-	last_tag=$(printf '%s' "$last_tag" | tr -c 'a-zA-Z0-9._-' '_')
 	if [ -f "$nncase_ver_file" ]; then
 		nncase_ver=$(sed -n 's/^#define NNCASE_VERSION "\(.*\)"/\1/p' "$nncase_ver_file")
 	fi
 	nncase_ver=$(printf '%s' "$nncase_ver" | tr -c 'a-zA-Z0-9._-' '_')
-	sdk_ver="${last_tag}-$(date +%Y%m%d-%H%M%S)-${commitid}-nncase${nncase_ver}"
+	sdk_ver="${release_version}-$(date +%Y%m%d-%H%M%S)-${commitid}-nncase${nncase_ver}"
 	mkdir -p "$rootfs_dir/etc/version"
 	printf 'sdk:%s\nCONF:%s\n' "$sdk_ver" "$(basename "$BASE_DIR" _defconfig)" > "$rootfs_dir/etc/version/release_version"
+	printf 'sdk:%s\n' "$sdk_ver"
 }
 auto_boot_proc()
 {
