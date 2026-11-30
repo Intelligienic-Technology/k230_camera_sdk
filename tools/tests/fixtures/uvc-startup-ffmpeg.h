@@ -13,8 +13,9 @@
 #define AVFMT_FLAG_NONBLOCK 4
 #define AVFMT_FLAG_NOBUFFER 8
 #define AVFMT_FLAG_IGNDTS 16
+#define AV_TIME_BASE 1000000
 typedef struct { int num, den; } AVRational;
-typedef struct { const char *fflags; } AVDictionary;
+typedef struct { const char *fflags; int framerate, width, height; } AVDictionary;
 typedef struct { int unused; } AVInputFormat;
 typedef struct { int id; } AVCodec;
 typedef struct {
@@ -39,7 +40,7 @@ typedef struct {
 } AVFormatContext;
 typedef struct {
     int codec_id, codec_type, width, height, pix_fmt;
-    AVRational time_base;
+    AVRational time_base, framerate;
     long bit_rate;
     int gop_size, max_b_frames, qmin, qmax;
     double qcompress;
@@ -75,4 +76,5 @@ void av_packet_move_ref(AVPacket *, AVPacket *);
 int av_read_frame(AVFormatContext *, AVPacket *);
 int avcodec_send_frame(AVCodecContext *, AVFrame *);
 int avcodec_receive_packet(AVCodecContext *, AVPacket *);
+int64_t av_gettime_relative(void);
 #endif

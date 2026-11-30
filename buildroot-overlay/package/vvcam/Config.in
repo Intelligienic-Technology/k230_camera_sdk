@@ -11,3 +11,10 @@ config BR2_PACKAGE_VVCAM
 config BR2_PACKAGE_VVCAM_DEF_SENSOR
     string "default sensor"
     default "ov5647"
+
+config BR2_PACKAGE_VVCAM_GC2093_UVC
+    bool "GC2093 USB camera profile"
+    depends on BR2_PACKAGE_VVCAM
+    depends on BR2_PACKAGE_VVCAM_DEF_SENSOR = "gc2093"
+    help
+        Use the GC2093's 1920x1080 60 fps ISP mode for the USB camera.

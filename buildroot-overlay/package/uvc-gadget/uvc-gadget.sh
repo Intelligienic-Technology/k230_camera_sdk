@@ -5,15 +5,20 @@ G="$CONFIGFS/usb_gadget/uvc_g1"
 FUNCTION="$G/functions/uvc.usb0"
 DWC2_DRIVER="/sys/bus/platform/drivers/dwc2"
 UDC_NAME="91500000.usb"
+UVC_PROFILE="/etc/vvcam/uvc-profile"
+FRAME_INTERVAL_30_FPS=333333
+# Truncate the 60 fps interval in 100 ns units to match DirectShow.
+GC2093_FAST_FRAME_INTERVAL=166666
 
 create_frame() {
-    # Example usage:
-    # create_frame <width> <height> <group> <format name>
+    # create_frame <width> <height> <group> <format name> <default interval> [other intervals ...]
 
     WIDTH=$1
     HEIGHT=$2
     FORMAT=$3
     NAME=$4
+    default_interval=$5
+    shift 4
 
     wdir=${FUNCTION}/streaming/$FORMAT/$NAME/${HEIGHT}p
     mkdir -p $wdir
@@ -50,16 +55,19 @@ create_frame() {
         mjpeg)
             # Match the encoded source capacity; reserve space for complete frames.
             frame_bytes=$(( WIDTH * HEIGHT * 2 ))
+            default_rate=$(( (10000000 + default_interval / 2) / default_interval ))
             echo "$frame_bytes" > "$wdir/dwMaxVideoFrameBufferSize"
-            echo "$(( frame_bytes * 8 * 30 ))" > "$wdir/dwMaxBitRate"
+            echo "$(( frame_bytes * 8 * default_rate ))" > "$wdir/dwMaxBitRate"
             echo "2000000" > "$wdir/dwMinBitRate"
         ;;
         *)
         echo $(( $WIDTH * $HEIGHT * 2 )) > $wdir/dwMaxVideoFrameBufferSize
         ;;
     esac
-    echo "333333" > $wdir/dwDefaultFrameInterval
-    echo "333333" > $wdir/dwFrameInterval
+    echo "$default_interval" > "$wdir/dwDefaultFrameInterval"
+    # Configfs accepts a newline-separated list of intervals in one write.
+    intervals=$(printf '%s\n' "$@")
+    printf '%s\n' "$intervals" > "$wdir/dwFrameInterval"
 }
 
 # Configfs owns attributes and default groups; remove only created objects.
@@ -160,11 +168,19 @@ start_uvc_gadget() (
     echo "k230 linux uvc" > $FUNCTION/function_name
 
     # 4. 创建帧描述符 (MJPEG format)
-    create_frame 640 360 mjpeg mjpeg
-    create_frame 1280 720 mjpeg mjpeg
-    create_frame 1920 1080 mjpeg mjpeg
-    create_frame 2592 1944 mjpeg mjpeg
-    echo 4 > "$FUNCTION/streaming/mjpeg/mjpeg/bDefaultFrameIndex"
+    if [ -f "$UVC_PROFILE" ] && [ "$(cat "$UVC_PROFILE")" = gc2093 ]; then
+        create_frame 1920 1080 mjpeg mjpeg "$GC2093_FAST_FRAME_INTERVAL" "$FRAME_INTERVAL_30_FPS"
+        create_frame 1280 720 mjpeg mjpeg "$GC2093_FAST_FRAME_INTERVAL" "$FRAME_INTERVAL_30_FPS"
+        create_frame 640 360 mjpeg mjpeg "$GC2093_FAST_FRAME_INTERVAL" "$FRAME_INTERVAL_30_FPS"
+        default_frame=1
+    else
+        create_frame 640 360 mjpeg mjpeg "$FRAME_INTERVAL_30_FPS"
+        create_frame 1280 720 mjpeg mjpeg "$FRAME_INTERVAL_30_FPS"
+        create_frame 1920 1080 mjpeg mjpeg "$FRAME_INTERVAL_30_FPS"
+        create_frame 2592 1944 mjpeg mjpeg "$FRAME_INTERVAL_30_FPS"
+        default_frame=4
+    fi
+    echo "$default_frame" > "$FUNCTION/streaming/mjpeg/mjpeg/bDefaultFrameIndex"
 
     # 5. Header linking
     mkdir $FUNCTION/streaming/header/h

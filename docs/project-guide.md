@@ -17,6 +17,7 @@ Commands below run from the repository root unless stated otherwise.
   - [Boot Logo Artwork](#boot-logo-artwork)
   - [Build Debian Image](#build-debian-image)
     - [IMX335 Variant](#imx335-variant)
+    - [GC2093 UVC Variant](#gc2093-uvc-variant)
   - [Incremental Build Commands](#incremental-build-commands)
     - [Select the Board Configuration Safely](#select-the-board-configuration-safely)
     - [Choose the Smallest Rebuild](#choose-the-smallest-rebuild)
@@ -25,8 +26,9 @@ Commands below run from the repository root unless stated otherwise.
     - [Root Filesystem and Debian Image](#root-filesystem-and-debian-image)
   - [Flash the eMMC Board](#flash-the-emmc-board)
   - [On-Device Notes](#on-device-notes)
-  - [Manual IMX335 USB Camera](#manual-imx335-usb-camera)
+  - [Manual USB Camera](#manual-usb-camera)
   - [Recover the CSI2 sensor by rebinding the MIPI driver](#recover-the-csi2-sensor-by-rebinding-the-mipi-driver)
+  - [Measure the UVC Baseline](#measure-the-uvc-baseline)
   - [Reference Links](#reference-links)
 
 ## Project Scope
@@ -50,6 +52,7 @@ Treat `output/`, `dl/`, downloaded tarballs, local config files, and generated i
 | SDK base | Buildroot 2025.02.1 wrapper |
 | Board defconfig | `k230_canmv_01studio_emmc_defconfig` |
 | IMX335 defconfig | `k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig` |
+| GC2093 UVC defconfig | `k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig` |
 | Linux DTBs | `k230-canmv-01studio-emmc-lcd`, `k230-canmv-01studio-emmc` |
 | U-Boot board | `k230_canmv_01studio` |
 | U-Boot DTB | `k230_canmv_01studio_mmc` |
@@ -219,6 +222,48 @@ The initial software/hardware assumptions for this variant are:
   input clock, and two MIPI data lanes.
 - VVCAM mode 1 is 2592x1944 at a nominal 30 fps, RAW12, with matching
   full-resolution ISP tuning files.
+
+### GC2093 UVC Variant
+
+Connect the MCM2M60M12F2 camera to CSI2. The UVC profile selects GC2093
+VVCAM mode 1 at 1920×1080 and nominal 60 fps with the existing 1080p ISP tuning.
+The original 01Studio eMMC profile still uses GC2093 mode 0 at 30 fps.
+
+The UVC profile ships with 60 Hz anti-flicker enabled. To match the local
+lighting, edit `antiFlikerMode` in the `AdaptiveAe` entry of
+`/etc/vvcam/gc2093-1080p60_auto.json`:
+
+| Value | Setting |
+| --- | --- |
+| `2` | 60 Hz (default) |
+| `1` | 50 Hz |
+| `0` | Off |
+
+Stop `k230-camera` and any other ISP clients before changing the setting.
+If the ISP is running, run `systemctl stop vvcam-isp.service`. The next
+camera start reads the new value. The VVCAM Debian package treats the JSON as
+a configuration file and tracks local edits during package upgrades.
+
+```bash
+make CONF=k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig
+make buildroot
+sudo make debian
+# For Ubuntu, use sudo make ubuntu.
+```
+
+Flash `debian.img.gz` or `ubuntu.img.gz` from
+`output/k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig/images/`.
+Use the camera packages built for the same profile as the image.
+
+To rebuild an existing GC2093 image after a sensor or ISP tuning change:
+
+```bash
+make CONF=k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig vvcam-dirclean
+make vvcam
+make buildroot
+sudo make debian
+# For Ubuntu, use sudo make ubuntu.
+```
 
 ## Incremental Build Commands
 
@@ -419,7 +464,9 @@ Bring up `wlan0` with `/etc/network/interfaces`:
 ifup wlan0
 ```
 
-## Manual IMX335 USB Camera
+<a id="manual-imx335-usb-camera"></a>
+
+## Manual USB Camera
 
 On the camera distribution image, `vvcam-drivers.service` loads the VVCAM
 modules at boot, including the MIPI driver that resets the sensor during probe.
@@ -440,12 +487,17 @@ k230-camera --no-lcd   # USB camera only
 The UVC gadget uses pid.codes VID `0x1209` and PID `0x0001` for testing only.
 Replace these IDs before production use.
 
-UVC uses `/dev/video1` and defaults to MJPEG 2592x1944 at a nominal 30 fps.
-The host can also select 640x360, 1280x720, or 1920x1080. Select MJPEG
-2592x1944 explicitly in PotPlayer if Windows retains an earlier resolution.
+UVC uses `/dev/video1`. Both profiles offer MJPEG at 640×360, 1280×720, and
+1920×1080 at 30 fps. The IMX335 default is 2592×1944 at nominal 30 fps.
+GC2093 offers 60 fps as the default USB rate at each of its three
+resolutions, with 1920×1080 as the default resolution. The GC2093 sensor stays
+at its 60 fps setting when the PC selects a 30 fps mode, and the application selects fresh
+input frames at the requested output rate before encoding. Select the resolution
+and frame rate explicitly if the viewing application remembers a previous setting.
 The USB high-speed endpoint uses interval 1 and a maximum packet setting of
-1024 bytes. Board testing produced clean headless 2592x1944 video at a reported
-30 fps with 1024; 2048 and 3072 showed corruption on this board/host setup.
+1024 bytes. IMX335 board testing produced clean headless 2592x1944 video at a
+reported 30 fps with 1024. Settings of 2048 and 3072 showed corruption on this
+board and host setup.
 These results implicate the USB multi-transaction path but do not establish
 its precise driver or host-side cause. JPEG quality remains 50 (1-100) and is
 not automatically reduced to maintain frame rate. Delivered throughput still
@@ -455,8 +507,7 @@ At UVC startup, the two USB output buffers are retained until they contain
 encoded packets. Encoder notifications wake the event loop to fill and queue
 available buffers. Startup must fill both initial buffers and start USB within
 10 seconds; otherwise it fails and records an error in
-`/run/k230-camera/uvc.log`. Encoded frames are not periodically discarded.
-JPEG quality, UVC descriptors, and endpoint settings are unchanged.
+`/run/k230-camera/uvc.log`.
 
 Capture uses nonblocking reads so a missing sensor frame does not hold up
 shutdown. If the vendor encoder remains blocked after a stop request, the
@@ -525,14 +576,44 @@ configuration's output directory. `sudo make debian` uses `.last_conf` set by
 the normal-user build command; do not pass `CONF` to `sudo make`, because that
 would make `.last_conf` root-owned.
 
-Hardware acceptance is still required. Confirm the first received frame is a
-valid JPEG, then test 640x360, 1280x720, 1920x1080, and 2592x1944 for 600
-seconds each, with at least 29 decoded FPS, no corrupt frames, and no gaps of
-1 second or longer. Also repeat start/stop, USB disconnect/reconnect, UVC mode
-changes, and runs with LCD preview both enabled and disabled. Measure frame
-counts against elapsed wall-clock time; VVCAM timestamp/sequence metadata is
-not reliable for FPS measurement. Host tests do not qualify these hardware
-behaviors.
+For hardware acceptance, use the same PC, USB cable, and a detailed moving scene.
+Run `k230-camera --no-lcd`. On GC2093, check that
+`cat /proc/vsi/isp_subdev0` reports sensor `gc2093` and mode `1`.
+Capture each advertised MJPEG mode for 600 seconds on Debian and Ubuntu.
+Confirm that the first frame and subsequent frames decode at the selected
+dimensions, with no corrupt frames or gaps of one second or longer. Require
+at least 97% of the target frame rate, or 58.2 decoded fps for a 60 fps mode
+and 29.1 decoded fps for a 30 fps mode. Count actual decoded frames against
+elapsed wall-clock time. Configure the host capture tool to
+preserve input cadence without frame duplication. On a Linux host, identify
+the gadget's video node with `v4l2-ctl --list-devices`, then run the following
+with that node and the mode under test:
+
+```bash
+ffmpeg -xerror -f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 60 \
+    -i /dev/videoN -t 600 -fps_mode passthrough -f null -
+```
+
+Stop the board's camera process and compare its GC2093 stream summary in
+`/run/k230-camera/uvc.log` with the host result. The summary includes the
+NV12 capture and MJPEG encode counts and elapsed time. If the two board
+counts are both low, measure sensor capture independently with the ISP
+running and UVC stopped, then compare it with the counts under USB load.
+
+For GC2093 timing and banding qualification, compare the previous image and
+the new image at the same anti-flicker setting first. Measure raw 1080p
+capture separately with UVC and LCD stopped, aiming for 59.5–60.5 fps without
+CSI or ISP errors. Compare captures of a stationary, evenly lit target under
+daylight and then under the original room light. Under that light, compare
+the new image with anti-flicker off and at 60 Hz. Check both UVC and LCD for
+moving and stationary bands. Confirm local overrides take effect after an
+ISP restart and that automatic exposure still responds to changes in light.
+
+On each image, verify a camera start after cold boot, repeat USB
+disconnect/reconnect and host open/close, and switch between GC2093 resolutions
+and between 60 and 30 fps at each resolution. Run `k230-camera` to verify
+LCD preview and record the concurrent USB frame rate separately. Check the
+IMX335 default and its other modes after changing the shared camera path.
 
 ## Recover the CSI2 sensor by rebinding the MIPI driver
 
@@ -592,6 +673,143 @@ mapping each time it probes.
    Stop it manually.
 6. If the reported IMX335 I²C error 121, mode-setting failure, or STREAMON
    failure recurs, repeat the rebind and check whether fresh frames return.
+
+## Measure the UVC Baseline
+
+Allow about 40 minutes per IMX335 image or 60 minutes per GC2093 image. For a
+comparison between Ubuntu 24.04 and Debian 13, use the same host, USB
+connection, and test scene for both runs.
+
+On the host, use Python 3.10 or newer and FFmpeg 6 or newer. On Ubuntu, install
+them with `sudo apt install python3 ffmpeg` and ensure your account can read and
+write `/dev/video*` (typically through the `video` group). On Windows, use an
+FFmpeg build with DirectShow support and add it to `PATH`. On either host,
+`--ffmpeg` accepts the path to the executable.
+
+Flash and boot the board image, connect the board's USB camera port to the
+host, and close any camera viewers. Run the host commands from the SDK
+checkout. `--runtime-distro` describes the board image. Use
+`--runtime-distro debian13` if the board is running Debian 13. The tool uses the
+IMX335 profile by default. The commands below select `--camera-profile gc2093`
+for a GC2093 image. Omit the option for IMX335.
+
+| Camera profile | MJPEG test modes |
+| --- | --- |
+| `imx335` | 640x360, 1280x720, 1920x1080, and 2592x1944 at 30 fps |
+| `gc2093` | 1920x1080, 1280x720, and 640x360, each at 60 and 30 fps |
+
+### Run with a serial port
+
+Install pySerial on the host with `sudo apt install python3-serial` on Ubuntu
+or `py -3 -m pip install --user pyserial` on Windows. On Ubuntu, make sure your
+account can read and write the serial device (typically through the `dialout`
+group).
+
+Connect the board's UART to the host, close any serial terminal using the
+port, and leave the camera launcher stopped. Substitute your serial port in
+the command for your host.
+
+Ubuntu host
+
+```bash
+python3 tools/camera-baseline.py --camera-profile gc2093 --start-camera --serial-port /dev/ttyUSB0 --runtime-distro ubuntu24.04
+```
+
+Windows host (PowerShell)
+
+```powershell
+py -3 tools/camera-baseline.py --camera-profile gc2093 --start-camera --serial-port COM4 --runtime-distro ubuntu24.04
+```
+
+The tool uses a root UART shell to start the camera, discovers its USB capture
+device, and stops the camera when the run ends. If prompted to log in, enter
+the board password privately. If several new cameras appear, select the K230
+at the prompt.
+
+### Run manually if serial is unavailable
+
+This method requires only Python and FFmpeg on the host.
+
+1. **Start the camera on the K230.** As root over network SSH or another
+   available board console, run `k230-camera --no-lcd` and leave it running.
+2. **Find the camera on the host.** Run the command for your host and copy
+   the K230 capture identifier. Check it again after switching board images.
+
+   Ubuntu host
+
+   ```bash
+   python3 tools/camera-baseline.py --list-devices
+   ```
+
+   Windows host (PowerShell)
+
+   ```powershell
+   py -3 tools/camera-baseline.py --list-devices
+   ```
+
+3. **Run the baseline on the host.** Replace `/dev/video2` or `USB Camera`
+   with the identifier from step 2.
+
+   Ubuntu host
+
+   ```bash
+   python3 tools/camera-baseline.py --camera-profile gc2093 --device '/dev/video2' --runtime-distro ubuntu24.04
+   ```
+
+   Windows host (PowerShell)
+
+   ```powershell
+   py -3 tools/camera-baseline.py --camera-profile gc2093 --device 'USB Camera' --runtime-distro ubuntu24.04
+   ```
+
+4. **Stop the camera.** After the run, press Ctrl+C in the board console to
+   stop the camera and restore ADB/MTP if it was active before the test.
+
+### Setup check and results
+
+For a setup check, add `--duration 15 --mode 640x360` to the capture command.
+`--mode` selects a resolution and runs every rate listed for it in the chosen
+profile, so this checks both 60 and 30 fps on GC2093 for 15 seconds each.
+Repeat `--mode` to select more resolutions or omit it for the full baseline.
+Optionally add `--image-id` with the image filename, build ID, or checksum to
+label the report.
+
+Open `summary.txt` in the `camera-baseline-*` folder printed by the tool. The
+folder is created in the current directory unless you set `--output-dir`.
+Each mode should report `ok` and meet 97% of its target decoded FPS over
+10 minutes. `report.json` uses schema version 2 and records the profile,
+requested fps, and throughput threshold for each mode. Check
+`meets_fps_reference` for automated throughput checks. The command reports
+capture and sample failures through its exit status. Save the run folder,
+including `report.json`, the FFmpeg logs, and any sample images. Keep failed
+or interrupted runs too.
+
+Use the [manual camera checks](#manual-usb-camera) to verify
+MJPEG integrity and check for one-second stalls. Run a separate soak test for
+long-term stability.
+
+### Add a camera profile
+
+Add the camera's advertised MJPEG resolution and frame-rate pairs to the
+profile table in `tools/camera-baseline.py` and verify them against the UVC
+gadget descriptor fixture in `tools/tests/test_uvc_gadget.py`. The tool
+computes the same 97% throughput threshold for each pair. Select the new
+profile with `--camera-profile` when qualifying both board images.
+
+### Optional UART diagnostics
+
+- **Log UART during a manual run.** With pySerial installed and the serial
+  port free, add `--serial-port` with your port to the manual capture command.
+  The tool saves UART output to `serial.log` without requiring a login. Add
+  `--serial-quiet` to hide the live UART echo.
+- **Troubleshoot automatic startup.** Set `--baud` if your console uses a
+  speed other than 115200 and `--username` if your UID 0 account has a name
+  other than `root`. If the UART prompt times out, save the error and
+  `serial.log`. Check logs for sensitive board information before sharing.
+- **Troubleshoot camera discovery.** The tool waits up to 30 seconds for the
+  camera to appear and records discovery in `discovery.log`. Supply `--device`
+  with the capture identifier to select a specific camera, including on
+  unattended runs where several cameras might appear.
 
 ## Reference Links
 

@@ -408,6 +408,9 @@ static const struct reg_list gc2093_1920x1080_30fps[] = {
     { 0, 0x00 }
 };
 
+#define GC2093_1080P60_FRAME_LENGTH 1218
+#define GC2093_1080P60_LINE_TIME 0.000013688
+
 static const struct reg_list gc2093_mipi2lane_1080p_60fps_mclk_24m_linear[] = {
     //MCLK = 24MHz, PCLK = 96MHz = 2628 x 1218 x 59.983/2
     /****system****/
@@ -451,13 +454,8 @@ static const struct reg_list gc2093_mipi2lane_1080p_60fps_mclk_24m_linear[] = {
     {0x0010, 0x8c},
     {0x0013, 0x15},
     {0x0019, 0x0c},
-#if defined (CONFIG_MPP_SENSOR_GC2093_ON_CSI0_USE_CHIP_CLK) || defined (CONFIG_MPP_SENSOR_GC2093_ON_CSI1_USE_CHIP_CLK) || defined (CONFIG_MPP_SENSOR_GC2093_ON_CSI2_USE_CHIP_CLK)
-    {0x0041, 0x05},	// frame length = 0x04c2 = 1218
-    {0x0042, 0x00},
-#else
-    {0x0041, 0x05 /* 0x04 */},	// frame length = 0x04c2 = 1218
-    {0x0042, 0x00 /* 0xc2 */},
-#endif
+    {0x0041, GC2093_1080P60_FRAME_LENGTH >> 8},
+    {0x0042, GC2093_1080P60_FRAME_LENGTH & 0xff},
     {0x0053, 0x60},
     {0x008d, 0x92},
     {0x0090, 0x00},
@@ -633,25 +631,25 @@ static struct gc2093_mode modes[] = {
             .bayer = VVCAM_BAYER_PAT_RGGB,
             .bit_width = 10,
             .ae_info = {
-                .frame_length = 1218,
-                .cur_frame_length = 1218,
-                .one_line_exp_time = 0.000013688,
+                .frame_length = GC2093_1080P60_FRAME_LENGTH,
+                .cur_frame_length = GC2093_1080P60_FRAME_LENGTH,
+                .one_line_exp_time = GC2093_1080P60_LINE_TIME,
                 .gain_accuracy = 1024,
                 .min_gain = 1.0,
                 .max_gain = 18.0,
                 .int_time_delay_frame = 2,
                 .gain_delay_frame = 2,
                 .color_type = 0,
-                .integration_time_increment = 0.000013688,
+                .integration_time_increment = GC2093_1080P60_LINE_TIME,
                 .gain_increment = (1.0f/64.0f),
-                .max_long_integraion_line = 1218 - 1,
+                .max_long_integraion_line = GC2093_1080P60_FRAME_LENGTH - 1,
                 .min_long_integraion_line = 1,
-                .max_integraion_line = 1218 - 1,
+                .max_integraion_line = GC2093_1080P60_FRAME_LENGTH - 1,
                 .min_integraion_line = 1,
-                .max_long_integraion_time = 0.000013688 * (1218 - 1),
-                .min_long_integraion_time = 0.000013688 * 1,
-                .max_integraion_time = 0.000013688 * (1218 - 1),
-                .min_integraion_time = 0.000013688 * 1,
+                .max_long_integraion_time = GC2093_1080P60_LINE_TIME * (GC2093_1080P60_FRAME_LENGTH - 1),
+                .min_long_integraion_time = GC2093_1080P60_LINE_TIME,
+                .max_integraion_time = GC2093_1080P60_LINE_TIME * (GC2093_1080P60_FRAME_LENGTH - 1),
+                .min_integraion_time = GC2093_1080P60_LINE_TIME,
                 .cur_long_integration_time = 0.0,
                 .cur_integration_time = 0.0,
                 .cur_long_again = 0.0,

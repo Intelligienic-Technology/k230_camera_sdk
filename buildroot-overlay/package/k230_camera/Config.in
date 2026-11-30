@@ -4,7 +4,7 @@ config BR2_PACKAGE_K230_CAMERA
 	depends on BR2_USE_WCHAR
 	depends on BR2_PACKAGE_BUSYBOX_SHOW_OTHERS
 	depends on BR2_PACKAGE_VVCAM
-	depends on BR2_PACKAGE_VVCAM_DEF_SENSOR = "imx335"
+	depends on BR2_PACKAGE_VVCAM_DEF_SENSOR = "imx335" || BR2_PACKAGE_VVCAM_GC2093_UVC
 	depends on BR2_PACKAGE_FFMPEG
 	select BR2_PACKAGE_UVC_GADGET
 	select BR2_PACKAGE_BASH
@@ -13,6 +13,6 @@ config BR2_PACKAGE_K230_CAMERA
 	select BR2_PACKAGE_UTIL_LINUX
 	select BR2_PACKAGE_UTIL_LINUX_BINARIES
 	help
-	  Manually run the IMX335 USB camera with an optional LCD preview.
-	  Requires the IMX335 VVCAM configuration and FFmpeg for encoding.
+	  Manually run an IMX335 or GC2093 USB camera with an optional LCD preview.
+	  Requires a supported VVCAM configuration and FFmpeg for encoding.
 	  No boot service is installed.

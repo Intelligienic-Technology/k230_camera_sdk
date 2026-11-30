@@ -1,10 +1,13 @@
+from fractions import Fraction
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[2] / "buildroot-overlay/package/uvc-gadget/uvc-gadget.sh"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "buildroot-overlay/package/uvc-gadget/uvc-gadget.sh"
 
 # Simulate configfs default groups and attributes, which cannot be removed
 # directly and vanish when their owning object is removed.
@@ -63,9 +66,11 @@ class LifecycleTest(unittest.TestCase):
         self.driver.mkdir()
         for name in ("unbind", "bind"):
             (self.driver / name).touch()
+        self.profile = self.root / "uvc-profile"
         self.script = self.root / "gadget.sh"
         self.script.write_text(SCRIPT.read_text()
             .replace('CONFIGFS="/sys/kernel/config"', f'CONFIGFS="{self.config}"')
+            .replace('UVC_PROFILE="/etc/vvcam/uvc-profile"', f'UVC_PROFILE="{self.profile}"')
             .replace('DWC2_DRIVER="/sys/bus/platform/drivers/dwc2"', f'DWC2_DRIVER="{self.driver}"'))
         self.env = dict(os.environ, PATH=f'{self.bin}:' + os.environ["PATH"], LOG=str(self.root / "log"), DRIVER=str(self.driver))
         self.gadget = self.config / "usb_gadget/uvc_g1"
@@ -105,9 +110,65 @@ class LifecycleTest(unittest.TestCase):
             self.assertEqual(int((frame / "wWidth").read_text()), width)
             self.assertEqual(int((frame / "wHeight").read_text()), height)
             self.assertEqual(int((frame / "dwMaxVideoFrameBufferSize").read_text()), width * height * 2)
+            self.assertEqual(int((frame / "dwDefaultFrameInterval").read_text()), 333333)
             self.assertEqual(int((frame / "dwFrameInterval").read_text()), 333333)
+            self.assertEqual(int((frame / "dwMaxBitRate").read_text()), width * height * 2 * 8 * 30)
+        self.assertEqual(self.frame_creation_order(), ["360p", "720p", "1080p", "1944p"])
+        self.assert_baseline_modes_match_descriptors("imx335", fmt)
         self.assertEqual((self.gadget / "idVendor").read_text().strip(), "0x1209")
         self.assertEqual((self.gadget / "idProduct").read_text().strip(), "0x0001")
+        result = self.run_action("cleanup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.gadget.exists())
+
+    def frame_creation_order(self):
+        return [Path(line).name for line in (self.root / "log").read_text().splitlines()
+                if line.startswith("mkdir -p ") and "/streaming/mjpeg/mjpeg/" in line]
+
+    def assert_baseline_modes_match_descriptors(self, profile, fmt):
+        baseline = runpy.run_path(str(ROOT / "tools/camera-baseline.py"))
+        args = baseline["parse_args"](["--device", "camera", "--runtime-distro", "debian13",
+                                       "--camera-profile", profile])
+        expected = set()
+        for mode in args.modes:
+            command = baseline["capture_input"]("dshow", "camera", mode)
+            fps = Fraction(command[command.index("-framerate") + 1])
+            # FFmpeg DirectShow truncates the requested interval before matching it.
+            expected.add((mode.resolution, int(10_000_000 / fps)))
+        advertised = set()
+        for frame in fmt.iterdir():
+            if frame.is_dir():
+                width = int((frame / "wWidth").read_text())
+                height = int((frame / "wHeight").read_text())
+                for interval in (frame / "dwFrameInterval").read_text().splitlines():
+                    advertised.add((f"{width}x{height}", int(interval)))
+        self.assertEqual(expected, advertised)
+
+    def test_gc2093_descriptors(self):
+        self.profile.write_text("gc2093\n")
+        result = self.run_action("start-managed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        function = self.gadget / "functions/uvc.usb0"
+        fmt = function / "streaming/mjpeg/mjpeg"
+        self.assertEqual((function / "streaming_maxpacket").read_text().strip(), "1024")
+        self.assertEqual((fmt / "bDefaultFrameIndex").read_text().strip(), "1")
+        self.assertEqual(self.frame_creation_order(), ["1080p", "720p", "360p"])
+        self.assertFalse((fmt / "1944p").exists())
+        for width, height, rate, intervals in (
+            (1920, 1080, 60, [166666, 333333]),
+            (1280, 720, 60, [166666, 333333]),
+            (640, 360, 60, [166666, 333333]),
+        ):
+            frame = fmt / f"{height}p"
+            frame_bytes = width * height * 2
+            self.assertEqual(int((frame / "wWidth").read_text()), width)
+            self.assertEqual(int((frame / "wHeight").read_text()), height)
+            self.assertEqual(int((frame / "dwMaxVideoFrameBufferSize").read_text()), frame_bytes)
+            self.assertEqual(int((frame / "dwMaxBitRate").read_text()), frame_bytes * 8 * rate)
+            self.assertEqual(int((frame / "dwDefaultFrameInterval").read_text()), intervals[0])
+            self.assertEqual([int(value) for value in (frame / "dwFrameInterval").read_text().splitlines()],
+                             intervals)
+        self.assert_baseline_modes_match_descriptors("gc2093", fmt)
         result = self.run_action("cleanup")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.gadget.exists())
@@ -155,9 +216,13 @@ class LifecycleTest(unittest.TestCase):
         self.assertNotIn("rmdir ", (self.root / "log").read_text())
 
     def test_partial_failure_is_cleaned(self):
-        result = self.run_action("start-managed", FAIL_AT="720p")
-        self.assertEqual(result.returncode, 42, result.stderr)
-        self.assertFalse(self.gadget.exists(), result.stderr)
+        for profile in (None, "gc2093\n"):
+            with self.subTest(profile=profile):
+                if profile is not None:
+                    self.profile.write_text(profile)
+                result = self.run_action("start-managed", FAIL_AT="720p")
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertFalse(self.gadget.exists(), result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

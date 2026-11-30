@@ -125,7 +125,8 @@ extract_distribution_debs() {
     fi
 
     if camera_is_profile "$BRW_BUILD_DIR"; then
-        camera_archives=("${deb_dir}/k230-vvcam.deb" "${deb_dir}/k230-camera.deb")
+        camera_archives=("${deb_dir}/k230-vvcam.deb" "${deb_dir}/k230-camera.deb"
+                         "${deb_dir}/k230-uvc-gadget.deb")
     fi
 
     for deb_file in "${archives[@]}"; do
@@ -137,7 +138,7 @@ extract_distribution_debs() {
         if (( ${#camera_archives[@]} )); then
             package=$(dpkg-deb -f "$deb_file" Package)
             case "$package" in
-                k230-vvcam|k230-camera) continue ;;
+                k230-vvcam|k230-camera|k230-uvc-gadtet) continue ;;
             esac
         fi
         dpkg -x "$deb_file" "${rootfs}/"

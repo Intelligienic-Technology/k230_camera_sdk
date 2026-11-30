@@ -8,6 +8,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROFILE = "k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig"
+GC2093_PROFILE = "k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig"
 BOARD = Path("buildroot-overlay/board/canaan/k230-soc")
 
 class CameraBuildTests(unittest.TestCase):
@@ -47,16 +48,21 @@ class CameraBuildTests(unittest.TestCase):
         hook = (REPO_ROOT / BOARD / "distribution/distribution.sh").read_text()
         functions = self.root / "distribution-functions.sh"
         functions.write_text(hook.split("# Main execution", 1)[0])
-        (self.target / "etc/version/release_version").write_text("sdk:v2-safe\n")
-        for dist in ("debian", "ubuntu", "openouler"):
-            result = subprocess.run(
-                ["bash", "-c", 'source "$1" "$3" "$2"; get_image_last_name "$3"',
-                 "test", str(functions), str(self.base), dist],
-                capture_output=True, text=True, env=self.env, timeout=10,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(),
-                             f"{PROFILE.removesuffix('_defconfig')}_{dist}_v2-safe.img.gz")
+        for profile in (PROFILE, GC2093_PROFILE):
+            base = self.base.with_name(profile)
+            version_dir = base / "target/etc/version"
+            version_dir.mkdir(parents=True, exist_ok=True)
+            (version_dir / "release_version").write_text("sdk:v2-safe\n")
+            for dist in ("debian", "ubuntu", "openouler"):
+                with self.subTest(profile=profile, distribution=dist):
+                    result = subprocess.run(
+                        ["bash", "-c", 'source "$1" "$3" "$2"; get_image_last_name "$3"',
+                         "test", str(functions), str(base), dist],
+                        capture_output=True, text=True, env=self.env, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(),
+                                     f"{profile.removesuffix('_defconfig')}_{dist}_v2-safe.img.gz")
         (self.target / "etc/version/release_version").write_text("sdk:../bad\n")
         result = subprocess.run(
             ["bash", "-c", 'source "$1" debian "$2"; get_image_last_name debian',

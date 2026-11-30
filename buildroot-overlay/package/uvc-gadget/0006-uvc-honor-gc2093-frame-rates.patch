@@ -1,0 +1,403 @@
+Subject: Honor GC2093 UVC frame rates
+
+Apply the GC2093 descriptor default at startup and round 100 ns
+intervals to the negotiated integer frame rate.
+
+Keep GC2093 in its native capture mode and discard early raw frames for
+compatibility rates. Preserve monotonic microsecond timestamps through
+the encoder and report frame counts once per GC2093 stream.
+
+diff --git a/include/uvcgadget/vpu-source.h b/include/uvcgadget/vpu-source.h
+--- a/include/uvcgadget/vpu-source.h
++++ b/include/uvcgadget/vpu-source.h
+@@ -21,6 +21,7 @@
+  */
+ 
+ struct video_source *vpu_source_create(const char *camera_device);
++int vpu_source_is_gc2093(struct video_source *src);
+ void vpu_source_init(struct video_source *src, struct events *events);
+ 
+ #endif /* __VPU_SOURCE_H__ */
+diff --git a/lib/stream.c b/lib/stream.c
+--- a/lib/stream.c
++++ b/lib/stream.c
+@@ -21,6 +21,7 @@
+ #include "v4l2.h"
+ #include "video-buffers.h"
+ #include "video-source.h"
++#include "vpu-source.h"
+ 
+ /*
+  * struct uvc_stream - Representation of a UVC stream
+@@ -405,13 +406,18 @@
+ 
+ 	if (stream->vpu_active)
+ 		return 0;
+-	stream->vpu_active = 1;
+ 	stream->vpu_failed = 0;
+ 	stream->primed_count = 0;
+ 	if (sink->fd < 0 || sink->fd >= FD_SETSIZE) {
+ 		ret = -EMFILE;
+ 		goto error;
+ 	}
++	/* GC2093 can start streaming with its initial commit values. */
++	ret = uvc_apply_default_format(stream->uvc);
++	if (ret < 0)
++		goto error;
++
++	stream->vpu_active = 1;
+ 	ret = uvc_stream_vpu_prepare_timer(stream);
+ 	if (ret < 0)
+ 		goto error;
+@@ -551,6 +557,9 @@
+ 	struct v4l2_pix_format fmt = *format;
+ 	int ret;
+ 
++	if (stream->vpu_active && vpu_source_is_gc2093(stream->src))
++		return -EBUSY;
++
+ 	printf("Setting format to 0x%08x %ux%u\n",
+ 		format->pixelformat, format->width, format->height);
+ 
+@@ -626,4 +635,5 @@
+ 				 struct video_source *src)
+ {
+ 	stream->src = src;
++	uvc_set_gc2093(stream->uvc, vpu_source_is_gc2093(src));
+ }
+diff --git a/lib/uvc.c b/lib/uvc.c
+--- a/lib/uvc.c
++++ b/lib/uvc.c
+@@ -36,9 +36,8 @@
+ 
+ 	int control;
+ 
+-	unsigned int fcc;
+-	unsigned int width;
+-	unsigned int height;
++	int commit_applied;
++	int gc2093;
+ };
+ 
+ static const char *uvc_request_names[] = {
+@@ -299,12 +298,59 @@
+ 	}
+ }
+ 
++static int
++uvc_apply_streaming_control(struct uvc_device *dev,
++			    const struct uvc_streaming_control *ctrl)
++{
++	const struct uvc_function_config_format *format;
++	const struct uvc_function_config_frame *frame;
++	struct v4l2_pix_format pixfmt = { 0 };
++	unsigned int interval = ctrl->dwFrameInterval;
++	unsigned int fps;
++	int ret;
++
++	if (!interval)
++		return -EINVAL;
++
++	format = &dev->fc->streaming.formats[ctrl->bFormatIndex - 1];
++	frame = &format->frames[ctrl->bFrameIndex - 1];
++	pixfmt.width = frame->width;
++	pixfmt.height = frame->height;
++	pixfmt.pixelformat = format->fcc;
++	pixfmt.field = V4L2_FIELD_NONE;
++	if (format->fcc == V4L2_PIX_FMT_MJPEG)
++		pixfmt.sizeimage = ctrl->dwMaxVideoFrameSize;
++
++	ret = uvc_stream_set_format(dev->stream, &pixfmt);
++	if (ret < 0 && dev->gc2093)
++		return ret;
++
++	/* UVC intervals use 100 ns units. Round to the nearest whole fps. */
++	fps = max(1U, (10000000U + interval / 2) / interval);
++	ret = uvc_stream_set_frame_rate(dev->stream, fps);
++	return dev->gc2093 ? ret : 0;
++}
++
++int uvc_apply_default_format(struct uvc_device *dev)
++{
++	int ret;
++
++	if (!dev->gc2093 || dev->commit_applied)
++		return 0;
++
++	ret = uvc_apply_streaming_control(dev, &dev->commit);
++	if (!ret)
++		dev->commit_applied = 1;
++	return ret;
++}
++
+ static void
+ uvc_events_process_data(struct uvc_device *dev,
+ 			const struct uvc_request_data *data)
+ {
+ 	const struct uvc_streaming_control *ctrl =
+ 		(const struct uvc_streaming_control *)&data->data;
++	struct uvc_streaming_control commit;
+ 	struct uvc_streaming_control *target;
+ 
+ 	switch (dev->control) {
+@@ -315,7 +361,7 @@
+ 
+ 	case UVC_VS_COMMIT_CONTROL:
+ 		printf("setting commit control, length = %d\n", data->length);
+-		target = &dev->commit;
++		target = &commit;
+ 		break;
+ 
+ 	default:
+@@ -327,31 +373,14 @@
+ 				   ctrl->bFrameIndex, ctrl->dwFrameInterval);
+ 
+ 	if (dev->control == UVC_VS_COMMIT_CONTROL) {
+-		const struct uvc_function_config_format *format;
+-		const struct uvc_function_config_frame *frame;
+-		struct v4l2_pix_format pixfmt;
+-		unsigned int fps;
+-
+-		format = &dev->fc->streaming.formats[target->bFormatIndex-1];
+-		frame = &format->frames[target->bFrameIndex-1];
+-
+-		dev->fcc = format->fcc;
+-		dev->width = frame->width;
+-		dev->height = frame->height;
+-
+-		memset(&pixfmt, 0, sizeof pixfmt);
+-		pixfmt.width = frame->width;
+-		pixfmt.height = frame->height;
+-		pixfmt.pixelformat = format->fcc;
+-		pixfmt.field = V4L2_FIELD_NONE;
+-		if (format->fcc == V4L2_PIX_FMT_MJPEG)
+-			pixfmt.sizeimage = target->dwMaxVideoFrameSize;
+-
+-		uvc_stream_set_format(dev->stream, &pixfmt);
+-
+-		/* fps is guaranteed to be non-zero and thus valid. */
+-		fps = 1.0 / (target->dwFrameInterval / 10000000.0);
+-		uvc_stream_set_frame_rate(dev->stream, fps);
++		int ret = uvc_apply_streaming_control(dev, &commit);
++
++		if (ret < 0) {
++			fprintf(stderr, "Failed to apply UVC commit: %s\n", strerror(-ret));
++			return;
++		}
++		dev->commit = commit;
++		dev->commit_applied = 1;
+ 	}
+ }
+ 
+@@ -434,6 +463,11 @@
+ 	dev->fc = fc;
+ }
+ 
++void uvc_set_gc2093(struct uvc_device *dev, int gc2093)
++{
++	dev->gc2093 = gc2093;
++}
++
+ int uvc_set_format(struct uvc_device *dev, struct v4l2_pix_format *format)
+ {
+ 	return v4l2_set_format(dev->vdev, format);
+diff --git a/lib/uvc.h b/lib/uvc.h
+--- a/lib/uvc.h
++++ b/lib/uvc.h
+@@ -20,6 +20,8 @@
+ void uvc_close(struct uvc_device *dev);
+ void uvc_events_init(struct uvc_device *dev, struct events *events);
+ void uvc_set_config(struct uvc_device *dev, struct uvc_function_config *fc);
++void uvc_set_gc2093(struct uvc_device *dev, int gc2093);
++int uvc_apply_default_format(struct uvc_device *dev);
+ int uvc_set_format(struct uvc_device *dev, struct v4l2_pix_format *format);
+ struct v4l2_device *uvc_v4l2_device(struct uvc_device *dev);
+ 
+diff --git a/lib/vpu-source.c b/lib/vpu-source.c
+--- a/lib/vpu-source.c
++++ b/lib/vpu-source.c
+@@ -13,6 +13,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <inttypes.h>
+ #include <limits.h>
+ #include <stdint.h>
+ #include <pthread.h>
+@@ -35,6 +36,7 @@
+ #include <libavdevice/avdevice.h>
+ #include <libavutil/imgutils.h>
+ #include <libavutil/opt.h>
++#include <libavutil/time.h>
+ 
+ #include "events.h"
+ #include "tools.h"
+@@ -44,17 +46,6 @@
+ #include "uvc.h"
+ #include "stream.h"
+ 
+-int frame_count = 0;
+-
+-
+-/* Get current time in milliseconds */
+-static uint64_t get_time_ms(void)
+-{
+-    struct timeval tv;
+-    gettimeofday(&tv, NULL);
+-    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+-}
+-
+ struct vpu_source {
+ 	struct video_source src;
+ 
+@@ -100,6 +91,7 @@
+ 
+ 	/* Frame rate */
+ 	int frame_rate;
++	int gc2093;
+ 
+ 	/* Sink device info (for direct buffer queueing) */
+ 	int sink_fd;
+@@ -111,6 +103,29 @@
+ 
+ #define to_vpu_source(s) container_of(s, struct vpu_source, src)
+ 
++int vpu_source_is_gc2093(struct video_source *s)
++{
++	const struct vpu_source *src;
++
++	if (!s || s->type != VIDEO_SOURCE_VPU_ENCODED)
++		return 0;
++	src = to_vpu_source(s);
++	return src->gc2093;
++}
++
++static int is_gc2093_profile(void)
++{
++	char profile[32];
++	FILE *file = fopen("/etc/vvcam/uvc-profile", "r");
++	int match;
++
++	if (!file)
++		return 0;
++	match = fgets(profile, sizeof(profile), file) && !strcmp(profile, "gc2093\n");
++	fclose(file);
++	return match;
++}
++
+ /* Keep source and UVC descriptor capacities consistent without integer overflow. */
+ static int mjpeg_frame_capacity(uint32_t width, uint32_t height, uint32_t *capacity)
+ {
+@@ -146,9 +161,13 @@
+ 	snprintf(video_size, sizeof(video_size), "%dx%d", width, height);
+ 
+ 	/* Configure camera capture parameters for low latency */
+-	char framerate_str[16];
+-	snprintf(framerate_str, sizeof(framerate_str), "%d", src->frame_rate);
+-	av_dict_set(&options, "framerate", framerate_str, 0);
++	/* GC2093 mode 1 captures at 60 fps regardless of the UVC commit. */
++	if (!src->gc2093) {
++		char framerate_str[16];
++
++		snprintf(framerate_str, sizeof(framerate_str), "%d", src->frame_rate);
++		av_dict_set(&options, "framerate", framerate_str, 0);
++	}
+ 	av_dict_set(&options, "pixel_format", "nv12", 0);
+ 	av_dict_set(&options, "probesize", "32", 0);
+ 	av_dict_set(&options, "video_size", video_size, 0);
+@@ -342,8 +361,10 @@
+ 	src->codec_ctx->width = width;
+ 	src->codec_ctx->height = height;
+ 	src->codec_ctx->pix_fmt = AV_PIX_FMT_NV12;
+-	src->codec_ctx->time_base = (AVRational){1, 30};
+-	//src->codec_ctx->framerate = (AVRational){30, 1};
++	/* Preserve microsecond PTS through the V4L2 encoder and UVC sink. */
++	src->codec_ctx->time_base = (AVRational){1, AV_TIME_BASE};
++	if (src->gc2093)
++		src->codec_ctx->framerate = (AVRational){src->frame_rate, 1};
+ 	src->codec_ctx->bit_rate = 0;  // Auto bitrate for MJPEG
+ 	src->codec_ctx->gop_size = 1;  // I-frame only for minimum latency
+ 	src->codec_ctx->max_b_frames = 0;
+@@ -439,6 +460,10 @@
+ {
+ 	struct vpu_source *src = arg;
+ 	AVPacket *raw_pkt = av_packet_alloc();
++	const int pace = src->gc2093 && src->frame_rate < 60;
++	const int64_t frame_interval_us = AV_TIME_BASE / src->frame_rate;
++	int64_t start_us = 0, next_frame_us = 0;
++	uint64_t raw_frames = 0, skipped_frames = 0, encoded_frames = 0;
+ 	int ret = -ENOMEM;
+ 
+ 	prctl(PR_SET_NAME, "vpu-encode", 0, 0, 0);
+@@ -455,9 +480,11 @@
+ 	if (ret < 0)
+ 		goto done;
+ 
++	start_us = av_gettime_relative();
+ 	while (!atomic_load(&src->stop_flag)) {
+ 		int cam_width = src->fmt_ctx->streams[0]->codecpar->width;
+ 		int cam_height = src->fmt_ctx->streams[0]->codecpar->height;
++		int64_t now_us;
+ 
+ 		ret = av_read_frame(src->fmt_ctx, raw_pkt);
+ 		if (ret == AVERROR(EAGAIN)) {
+@@ -473,12 +500,27 @@
+ 			continue;
+ 		}
+ 
+-		frame_count++;
++		/* The ISP does not stamp capture buffers. Use the monotonic clock
++		 * at dequeue, with tolerance for the 60 fps capture/poll jitter. */
++		now_us = av_gettime_relative();
++		raw_frames++;
++		if (pace) {
++			if (now_us < next_frame_us - frame_interval_us / 4) {
++				skipped_frames++;
++				av_packet_unref(raw_pkt);
++				continue;
++			}
++			/* Preserve cadence across jitter and skip missed slots. */
++			if (!next_frame_us || now_us - next_frame_us >= frame_interval_us)
++				next_frame_us = now_us;
++			next_frame_us += frame_interval_us;
++		}
++
+ 		src->frame->data[0] = raw_pkt->data;
+ 		src->frame->linesize[0] = cam_width;
+ 		src->frame->data[1] = raw_pkt->data + cam_width * cam_height;
+ 		src->frame->linesize[1] = cam_width;
+-		src->frame->pts = frame_count * (1000000ULL / src->frame_rate);
++		src->frame->pts = now_us;
+ 
+ 		ret = avcodec_send_frame(src->codec_ctx, src->frame);
+ 		if (ret < 0)
+@@ -489,6 +531,7 @@
+ 				break;
+ 			if (ret < 0)
+ 				goto done;
++			encoded_frames++;
+ 			ret = queue_encoded_packet(src, src->pkt);
+ 			if (ret < 0)
+ 				goto done;
+@@ -498,6 +541,12 @@
+ 
+ done:
+ 	av_packet_free(&raw_pkt);
++	if (src->gc2093 && start_us)
++		fprintf(stderr, "GC2093 UVC %dx%d@%d elapsed_us=%" PRId64
++			" raw=%" PRIu64 " skipped=%" PRIu64 " encoded=%" PRIu64 "\n",
++			src->set_width, src->set_height, src->frame_rate,
++			av_gettime_relative() - start_us, raw_frames, skipped_frames,
++			encoded_frames);
+ 	if (!atomic_load(&src->stop_flag))
+ 		vpu_source_fail(src, ret);
+ 	return NULL;
+@@ -770,7 +819,7 @@
+ 		return NULL;
+ 	}
+ 
+-	/* Default frame rate 30 */
++	src->gc2093 = is_gc2093_profile();
+ 	src->frame_rate = 30;
+ 
+ 	pthread_mutex_init(&src->packet_mutex, NULL);

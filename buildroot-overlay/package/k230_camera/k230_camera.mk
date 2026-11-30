@@ -25,7 +25,7 @@ define K230_CAMERA_BUILD_DEB
 		'Architecture: all' \
 		'Depends: bash, coreutils, psmisc, util-linux, k230-vvcam (>= 1.1), k230-uvc-gadtet' \
 		'Maintainer: K230 Dev <dev@example.com>' \
-		'Description: Manual IMX335 USB camera and optional LCD preview' \
+		'Description: Manual USB camera and optional LCD preview' \
 		> $(@D)/deb/DEBIAN/control
 	$(INSTALL) -d -m 0755 $(BINARIES_DIR)/deb
 	dpkg-deb --build --root-owner-group $(@D)/deb $(BINARIES_DIR)/deb/k230-camera.deb

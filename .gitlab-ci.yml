@@ -3,7 +3,12 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE == "push" && !$CI_COMMIT_TAG'
     - if: '$CI_PIPELINE_SOURCE == "web"'
 
-k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
+stages:
+  - approve
+  - build
+
+build_cameras:
+  stage: approve
   when: manual
   allow_failure: false
   image:
@@ -11,9 +16,20 @@ k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
     pull_policy: never
   tags:
     - k230-build
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "Camera builds approved."
+
+.k230-camera-build:
+  stage: build
+  image:
+    name: k230-build:ubuntu24.04-xuantie3.0.2-packaging
+    pull_policy: never
+  tags:
+    - k230-build
   timeout: 4 hours
   variables:
-    K230_DEFCONFIG: k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig
     GIT_STRATEGY: clone
     FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR: "true"
     RUNNER_SCRIPT_TIMEOUT: "3h50m"
@@ -65,3 +81,13 @@ k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
     paths:
       - dl/
     policy: pull-push
+
+k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
+  extends: .k230-camera-build
+  variables:
+    K230_DEFCONFIG: k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig
+
+k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig:
+  extends: .k230-camera-build
+  variables:
+    K230_DEFCONFIG: k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig

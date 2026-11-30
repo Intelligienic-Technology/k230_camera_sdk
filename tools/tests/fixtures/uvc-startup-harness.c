@@ -12,8 +12,12 @@
 #include "lib/events.c"
 #include "lib/video-buffers.c"
 #include "lib/video-source.c"
+static FILE *open_camera_profile(const char *path, const char *mode);
+#define fopen open_camera_profile
 #include "lib/vpu-source.c"
+#undef fopen
 #include "lib/stream.c"
+#include "lib/uvc.c"
 
 static pthread_t main_thread;
 static struct v4l2_device sink;
@@ -23,10 +27,14 @@ static struct video_source *source;
 static int qbuf_count, empty_count, stream_on_count, stream_off_count;
 static int queue_error, stream_error, complete_index = -1;
 static unsigned int lengths[128];
+static int64_t timestamps[128];
 static int owned[2];
 static atomic_int packet_objects;
 static pthread_mutex_t camera_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int camera_sizes[128], camera_head, camera_tail;
+static int64_t camera_times[128];
+static int use_gc2093_profile, negotiated_gc2093_fps;
+static _Thread_local int64_t capture_time = 1000000, encoded_pts;
 static _Thread_local int encoded_size, encoded_ready;
 static atomic_int reads, produced, eagain_reads;
 static int send_error, receive_wedged;
@@ -39,12 +47,32 @@ static long long milliseconds(void)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return now.tv_sec * 1000LL + now.tv_nsec / 1000000;
 }
-static void provide_frame(int size)
+static void provide_timed_frame(int size, int64_t timestamp)
 {
     pthread_mutex_lock(&camera_mutex);
     assert(camera_tail < 128);
+    camera_times[camera_tail] = timestamp;
     camera_sizes[camera_tail++] = size;
     pthread_mutex_unlock(&camera_mutex);
+}
+static void provide_frame(int size) { provide_timed_frame(size, 0); }
+
+static FILE *open_camera_profile(const char *path, const char *mode)
+{
+    assert(!strcmp(path, "/etc/vvcam/uvc-profile"));
+    assert(!strcmp(mode, "r"));
+    if (!use_gc2093_profile) return NULL;
+    FILE *file = tmpfile();
+    assert(file && fputs("gc2093\n", file) >= 0);
+    rewind(file);
+    return file;
+}
+int64_t av_gettime_relative(void)
+{
+    struct timespec now;
+    if (use_gc2093_profile) return capture_time;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return now.tv_sec * 1000000LL + now.tv_nsec / 1000;
 }
 
 void avdevice_register_all(void) {}
@@ -52,10 +80,16 @@ AVInputFormat *av_find_input_format(const char *name)
 { static AVInputFormat format; return &format; }
 int av_dict_set(AVDictionary **dict, const char *key, const char *value, int flags)
 {
-    if (!strcmp(key, "fflags")) {
-        if (!*dict) *dict = calloc(1, sizeof(**dict));
-        (*dict)->fflags = value;
+    if (!*dict) {
+        *dict = calloc(1, sizeof(**dict));
+        assert(*dict);
     }
+    if (!strcmp(key, "fflags"))
+        (*dict)->fflags = value;
+    else if (!strcmp(key, "framerate"))
+        (*dict)->framerate = atoi(value);
+    else if (!strcmp(key, "video_size"))
+        assert(sscanf(value, "%dx%d", &(*dict)->width, &(*dict)->height) == 2);
     return 0;
 }
 int av_dict_set_int(AVDictionary **dict, const char *key, int64_t value, int flags)
@@ -73,12 +107,14 @@ int avformat_open_input(AVFormatContext **ctx, const char *device,
     if (*options && (*options)->fflags && (*options)->fflags[0] != '+')
         (*ctx)->flags = 0;
     assert((*ctx)->flags & AVFMT_FLAG_NONBLOCK);
+    assert(*options && (*options)->framerate == (use_gc2093_profile ? 0 : 30));
 #endif
     (*ctx)->nb_streams = 1;
     (*ctx)->streams = calloc(1, sizeof(AVStream *));
     (*ctx)->streams[0] = calloc(1, sizeof(AVStream));
     AVCodecParameters *params = calloc(1, sizeof(*params));
-    params->width = params->height = 8;
+    params->width = (*options)->width;
+    params->height = (*options)->height;
     params->format = AV_PIX_FMT_NV12;
     (*ctx)->streams[0]->codecpar = params;
     return 0;
@@ -98,6 +134,8 @@ int avcodec_open2(AVCodecContext *ctx, const AVCodec *codec, AVDictionary **opti
 {
 #if !LEGACY_STARTUP
     assert(!pthread_equal(pthread_self(), main_thread));
+    assert(ctx->time_base.num == 1 && ctx->time_base.den == AV_TIME_BASE);
+    assert(ctx->framerate.num == negotiated_gc2093_fps);
 #endif
     return 0;
 }
@@ -130,10 +168,13 @@ int av_read_frame(AVFormatContext *ctx, AVPacket *packet)
 #endif
         pthread_mutex_lock(&camera_mutex);
         if (camera_head < camera_tail) {
+            capture_time = camera_times[camera_head];
             encoded_size = camera_sizes[camera_head++];
             pthread_mutex_unlock(&camera_mutex);
-            packet->size = 96;
-            packet->data = calloc(1, 96);
+            AVCodecParameters *params = ctx->streams[0]->codecpar;
+            packet->size = params->width * params->height * 3 / 2;
+            packet->data = calloc(1, packet->size);
+            assert(packet->data);
             atomic_fetch_add(&reads, 1);
             return 0;
         }
@@ -151,6 +192,7 @@ int av_read_frame(AVFormatContext *ctx, AVPacket *packet)
 int avcodec_send_frame(AVCodecContext *ctx, AVFrame *frame)
 {
     if (send_error) return -EIO;
+    encoded_pts = frame->pts;
     encoded_ready = 1;
     return 0;
 }
@@ -171,18 +213,16 @@ int avcodec_receive_packet(AVCodecContext *ctx, AVPacket *packet)
         packet->data[encoded_size - 2] = 0xff;
         packet->data[encoded_size - 1] = 0xd9;
     }
-    packet->pts = 1234567;
+    packet->pts = use_gc2093_profile ? encoded_pts : 1234567;
     atomic_fetch_add(&produced, 1);
     return 0;
 }
 
-struct v4l2_device *uvc_v4l2_device(struct uvc_device *uvc) { return &sink; }
-struct uvc_device *uvc_open(const char *name, struct uvc_stream *s)
-{ return (struct uvc_device *)&sink; }
-void uvc_close(struct uvc_device *uvc) {}
-void uvc_set_config(struct uvc_device *uvc, struct uvc_function_config *fc) {}
-void uvc_events_init(struct uvc_device *uvc, struct events *events) {}
-int uvc_set_format(struct uvc_device *uvc, struct v4l2_pix_format *format) { return 0; }
+struct v4l2_device *v4l2_open(const char *name) { return &sink; }
+void v4l2_close(struct v4l2_device *dev)
+{ events_unwatch_fd(&event_loop, dev->fd, EVENT_EXCEPTION); }
+int v4l2_set_format(struct v4l2_device *dev, struct v4l2_pix_format *format)
+{ return 0; }
 int v4l2_alloc_buffers(struct v4l2_device *dev, enum v4l2_memory mem, unsigned int count)
 {
     on_main(); assert(count == 2); assert(!dev->buffers.nbufs);
@@ -212,6 +252,7 @@ int v4l2_queue_buffer(struct v4l2_device *dev, struct video_buffer *buf)
     assert(buf->index < 2); assert(!owned[buf->index]);
     if (queue_error) return -EIO;
     owned[buf->index] = 1;
+    timestamps[qbuf_count] = buf->timestamp.tv_sec * 1000000LL + buf->timestamp.tv_usec;
     lengths[qbuf_count++] = buf->bytesused;
     if (!buf->bytesused) empty_count++;
 #if !LEGACY_STARTUP
@@ -220,7 +261,8 @@ int v4l2_queue_buffer(struct v4l2_device *dev, struct video_buffer *buf)
     assert(jpeg[0] == 0xff && jpeg[1] == 0xd8);
     assert(jpeg[buf->bytesused - 2] == 0xff && jpeg[buf->bytesused - 1] == 0xd9);
     for (unsigned int i = 2; i + 2 < buf->bytesused; i++) assert(jpeg[i] == 0x5a);
-    assert(buf->timestamp.tv_sec == 1 && buf->timestamp.tv_usec == 234567);
+    if (!use_gc2093_profile)
+        assert(buf->timestamp.tv_sec == 1 && buf->timestamp.tv_usec == 234567);
 #endif
     return 0;
 }
@@ -271,8 +313,30 @@ static void wait_produced(int expected)
     while (atomic_load(&produced) < expected && milliseconds() < until) usleep(1000);
     assert(atomic_load(&produced) >= expected);
 }
+
+#define GC2093_FAST_FRAME_INTERVAL 166666U
+
 static void setup(void)
 {
+    static unsigned int gc2093_intervals[] = { GC2093_FAST_FRAME_INTERVAL, 333333 };
+    static unsigned int legacy_intervals[] = { 333333 };
+    static struct uvc_function_config_frame frames[] = {
+        { 1, 1920, 1080, 2, gc2093_intervals },
+        { 2, 1280, 720, 2, gc2093_intervals },
+        { 3, 640, 360, 2, gc2093_intervals },
+    };
+    static struct uvc_function_config_format format = {
+        .index = 1, .fcc = V4L2_PIX_FMT_MJPEG, .num_frames = 3, .frames = frames,
+    };
+    static struct uvc_function_config config = {
+        .streaming = { .num_formats = 1, .formats = &format },
+    };
+
+    if (!use_gc2093_profile) {
+        frames[0] = (struct uvc_function_config_frame){ 1, 8, 8, 1, legacy_intervals };
+        format.num_frames = 1;
+    }
+
     main_thread = pthread_self();
     sink.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); assert(sink.fd >= 0);
     events_init(&event_loop);
@@ -281,9 +345,12 @@ static void setup(void)
     stream = uvc_stream_new("host-usb"); assert(stream);
     uvc_stream_set_event_handler(stream, &event_loop);
     uvc_stream_set_video_source(stream, source);
-    struct v4l2_pix_format format = { .width = 8, .height = 8,
-                                    .pixelformat = V4L2_PIX_FMT_MJPEG };
-    assert(uvc_stream_set_format(stream, &format) == 0);
+    uvc_stream_init_uvc(stream, &config);
+    if (!use_gc2093_profile) {
+        struct v4l2_pix_format pixfmt = { .width = 8, .height = 8,
+                                         .pixelformat = V4L2_PIX_FMT_MJPEG };
+        assert(uvc_stream_set_format(stream, &pixfmt) == 0);
+    }
 }
 static void teardown(void)
 {
@@ -296,9 +363,61 @@ static void teardown(void)
     events_cleanup(&event_loop); close(sink.fd);
 }
 
+#if !LEGACY_STARTUP
+static void commit_mode(unsigned int frame, unsigned int interval)
+{
+    const struct uvc_streaming_control ctrl = {
+        .bFormatIndex = 1, .bFrameIndex = frame, .dwFrameInterval = interval,
+    };
+    struct uvc_request_data data = { .length = sizeof(ctrl) };
+    memcpy(data.data, &ctrl, sizeof(ctrl));
+    stream->uvc->control = UVC_VS_COMMIT_CONTROL;
+    uvc_events_process_data(stream->uvc, &data);
+}
+
+static void verify_gc2093_frames(void)
+{
+    provide_timed_frame(31, 1234000);
+    provide_timed_frame(47, 1249000);
+    if (negotiated_gc2093_fps == 60) {
+        wait_qbuf(2);
+        assert(lengths[0] == 31 && lengths[1] == 47);
+        assert(timestamps[0] == 1234000 && timestamps[1] == 1249000);
+        unsigned int frame = stream->uvc->commit.bFrameIndex;
+        commit_mode(frame == 1 ? 2 : 1, 333333);
+        assert(stream->uvc->commit.bFrameIndex == frame);
+        assert(stream->uvc->commit.dwFrameInterval == GC2093_FAST_FRAME_INTERVAL);
+        return;
+    }
+
+    provide_timed_frame(63, 1265900);
+    provide_timed_frame(71, 1282000);
+    provide_timed_frame(79, 1400000);
+    provide_timed_frame(87, 1401000);
+    provide_timed_frame(95, 1432000);
+    provide_timed_frame(99, 1457333);
+    provide_timed_frame(103, 1473000);
+    wait_qbuf(2);
+    complete_index = 0;
+    wait_qbuf(3);
+    complete_index = 1;
+    wait_qbuf(4);
+    complete_index = 0;
+    wait_qbuf(5);
+    assert(atomic_load(&reads) == 9 && atomic_load(&produced) == 5);
+    assert(lengths[0] == 31 && lengths[1] == 63 && lengths[2] == 79);
+    assert(lengths[3] == 95 && lengths[4] == 103);
+    assert(timestamps[0] == 1234000 && timestamps[1] == 1265900);
+    assert(timestamps[2] == 1400000 && timestamps[3] == 1432000 && timestamps[4] == 1473000);
+}
+#endif
+
 int main(int argc, char **argv)
 {
-    assert(argc == 2); setup();
+    assert(argc == 2);
+    const char *scenario = argv[1];
+    use_gc2093_profile = !strncmp(scenario, "gc2093-", 7);
+    setup();
 #if LEGACY_STARTUP
     /* Keep the legacy worker's FFmpeg boundary interruptible for teardown;
      * the QBUF regression itself runs entirely unchanged production code. */
@@ -310,15 +429,37 @@ int main(int argc, char **argv)
     vpu->stop_flag = 1; provide_frame(32);
     teardown();
 #else
-    const char *scenario = argv[1];
     if (!strcmp(scenario, "queue-error")) queue_error = 1;
     if (!strcmp(scenario, "stream-error")) stream_error = 1;
     if (!strcmp(scenario, "encoder-error")) send_error = 1;
     if (!strcmp(scenario, "wedged-encoder")) receive_wedged = 1;
+    if (use_gc2093_profile) {
+        unsigned int frame = 1;
+        unsigned int interval = GC2093_FAST_FRAME_INTERVAL;
+        if (strcmp(scenario, "gc2093-default")) {
+            unsigned int height;
+            unsigned int fps;
+            assert(sscanf(scenario, "gc2093-%up%u", &height, &fps) == 2);
+            assert(height == 1080 || height == 720 || height == 360);
+            assert(fps == 60 || fps == 30);
+            frame = height == 1080 ? 1 : height == 720 ? 2 : 3;
+            interval = fps == 60 ? GC2093_FAST_FRAME_INTERVAL : 333333;
+            commit_mode(frame, interval);
+        }
+        negotiated_gc2093_fps = interval == GC2093_FAST_FRAME_INTERVAL ? 60 : 30;
+        assert(stream->uvc->commit.bFrameIndex == frame);
+        assert(stream->uvc->commit.dwFrameInterval == interval);
+    }
     uvc_stream_enable(stream, 1);
     assert(qbuf_count == 0 && stream_on_count == 0);
     struct vpu_source *vpu = to_vpu_source(source);
-    if (!strcmp(scenario, "wedged-encoder")) {
+    if (use_gc2093_profile) {
+        unsigned int frame = stream->uvc->commit.bFrameIndex;
+        assert(vpu->set_width == (frame == 1 ? 1920 : frame == 2 ? 1280 : 640));
+        assert(vpu->set_height == (frame == 1 ? 1080 : frame == 2 ? 720 : 360));
+        assert(vpu->frame_rate == negotiated_gc2093_fps);
+        verify_gc2093_frames();
+    } else if (!strcmp(scenario, "wedged-encoder")) {
         provide_frame(32);
         long long until = milliseconds() + 1000;
         while (!atomic_load(&receive_entered) && milliseconds() < until) usleep(1000);

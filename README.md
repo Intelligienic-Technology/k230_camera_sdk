@@ -1,11 +1,13 @@
-# Intelligienic K230 IMX335 USB Camera
+# Intelligienic K230 USB Camera
 
 Intelligienic release: **v0.1.00**.
 
-This application turns the **CM-K230 Base Board with eMMC and an IMX335 camera** into a USB UVC camera, with optional LCD preview. The SDK can package either a Debian 13 or Ubuntu 24.04 runtime image with the IMX335 VVCAM configuration, FFmpeg, and the `k230-camera` application.
+This application turns the **CM-K230 Base Board with eMMC** into a USB UVC camera, with optional LCD preview. The SDK packages Debian 13 and Ubuntu 24.04 runtime images with sensor-specific VVCAM settings, FFmpeg, and the `k230-camera` application.
 
-The application profile is `k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig`. **Connect the IMX335 camera module to the board's CSI2 connector.**
-The module must be compatible with this connector; the driver uses I2C bus 0, address `0x1a`, a 24 MHz input clock, and two MIPI data lanes.
+| Camera module | Build profile | Default MJPEG mode |
+| --- | --- | --- |
+| IMX335 (MCM5M30M12F3) | `k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig` | 2592×1944 at 30 fps |
+| GC2093 (MCM2M60M12F2) | `k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig` | 1920×1080 at 60 fps |
 
 ## Host Setup
 A host machine run `Ubuntu 20.04`, `Ubuntu 22.04` and `Ubuntu 24.04` for cross compiling is required.
@@ -42,7 +44,7 @@ make CONF=k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig
 make buildroot
 ```
 
-`make CONF=...` selects the profile **and builds it**. The following `make buildroot` resumes or regenerates its base images. Selection is saved in `.last_conf` for subsequent commands. Run selection and compilation as your normal user; distribution image generation requires root. Select this profile explicitly on a fresh checkout; the SDK's fallback configuration is unchanged.
+The example selects IMX335. For GC2093, use the corresponding profile from the table above. `make CONF=...` selects the profile **and builds it**, and `make buildroot` resumes or regenerates its base images. Selection is saved in `.last_conf` for subsequent commands. Run selection and compilation as your normal user. Distribution image generation requires root.
 
 Then choose the operating system to run on the K230 and run its packaging command:
 
@@ -58,13 +60,11 @@ sudo make ubuntu
 
 Both commands require the selected profile's existing `sysimage-sdcard.img`. They package built artifacts without compiling changed components. See the [incremental build guide](docs/project-guide.md#incremental-build-commands) before rebuilding individual components; its examples use Debian packaging, so use `sudo make ubuntu` when packaging Ubuntu.
 
-Existing users of the previous IMX335 profile must select the shared profile above. Existing build directories are not migrated automatically.
-
 ## Hardware Setup
 
 ![CM-K230 carrier board showing CSI2, DSI, the Type-C USB device port, BOOT0, and the TX0/RX0/GND serial console header](docs/pic/K230_SoM_CarrierBoard.png)
 
-With board power off, connect a compatible IMX335 camera module to **CSI2**. If using LCD preview, connect the compatible LCD to **DSI** before powering on.
+With board power off, connect the camera module that matches your image to **CSI2**. If using LCD preview, connect the compatible LCD to **DSI** before powering on.
 
 Use these separate connections:
 
@@ -80,7 +80,7 @@ The serial console uses the header, not the Type-C USB device port.
 The selected distribution's image is under:
 
 ```text
-output/k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig/images/
+output/<build-profile>/images/
 ```
 
 Flash `debian.img.gz` for Debian or `ubuntu.img.gz` for Ubuntu. The same directory contains a versioned `*_debian_*.img.gz` or `*_ubuntu_*.img.gz` symlink for each packaged distribution, base `sysimage-sdcard.img` artifacts, kernel and device trees, and DEB packages under `deb/`.
@@ -116,10 +116,10 @@ k230-camera           # USB camera with LCD preview
 k230-camera --no-lcd  # USB camera only
 ```
 
-On the USB host, select the camera in a UVC-compatible viewer. The default stream is MJPEG at 2592×1944 with a nominal 30 fps; the host can also select 640×360, 1280×720, or 1920×1080. Actual throughput depends on scene complexity and host behavior. The optional LCD preview uses an 800×480 output.
+On the USB host, select the camera and MJPEG mode in a UVC-compatible viewer. Both profiles offer 640×360, 1280×720, and 1920×1080 at 30 fps. GC2093 also offers 60 fps at all three resolutions, with 1920×1080 at 60 fps as the camera default. Actual throughput depends on scene complexity and host behavior. Use `--no-lcd` to qualify the GC2093 60 fps modes. Optional LCD preview uses an 800×480 output.
 
 Press Ctrl+C to stop the camera. For troubleshooting and advanced operation,
-see the [camera guide](docs/project-guide.md#manual-imx335-usb-camera).
+see the [camera guide](docs/project-guide.md#manual-usb-camera).
 
 The UVC gadget uses test VID `0x1209` and PID `0x0001`; replace these IDs before production use.
 

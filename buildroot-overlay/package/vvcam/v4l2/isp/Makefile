@@ -5,6 +5,9 @@ ccflags-y += -DBR2_PACKAGE_VVCAM_DEF_SENSOR_OV5647
 #$(error "xccflags-y=$(ccflags-y)")
 else ifeq   ($(BR2_PACKAGE_VVCAM_DEF_SENSOR), gc2093)
 ccflags-y += -DBR2_PACKAGE_VVCAM_DEF_SENSOR_GC2093
+ifeq ($(BR2_PACKAGE_VVCAM_GC2093_UVC),y)
+ccflags-y += -DBR2_PACKAGE_VVCAM_GC2093_UVC
+endif
 else ifeq   ($(BR2_PACKAGE_VVCAM_DEF_SENSOR), gc2053)
 ccflags-y += -DBR2_PACKAGE_VVCAM_DEF_SENSOR_GC2053
 else ifeq   ($(BR2_PACKAGE_VVCAM_DEF_SENSOR), imx335)

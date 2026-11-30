@@ -1,4 +1,5 @@
 """Host checks for camera ISP readiness and VVCAM boot migration."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,11 +10,58 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CAMERA_DEB = REPO_ROOT / "buildroot-overlay/package/vvcam/deb-camera"
+OVERLAY = REPO_ROOT / "buildroot-overlay"
+VVCAM_PACKAGE = OVERLAY / "package/vvcam"
+CAMERA_DEB = VVCAM_PACKAGE / "deb-camera"
 WAIT_FOR_ISP = CAMERA_DEB / "etc/vvcam/wait-for-isp.sh"
 SYSTEM_UNITS = Path("etc/systemd/system")
 DISTRIBUTION_SCRIPT = REPO_ROOT / "buildroot-overlay/board/canaan/k230-soc/distribution/distribution.sh"
 CAMERA_PROFILE = "k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig"
+GC2093_PROFILE = "k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig"
+
+
+class Gc2093TimingTests(unittest.TestCase):
+    def test_mode_1_registers_match_frame_length_and_exposure_limits(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root / "timing.c"
+            source.write_text("""\
+#include <assert.h>
+#include "gc2093.c"
+
+int main(void)
+{
+    const struct gc2093_mode *mode = &modes[1];
+    const struct vvcam_ae_info *ae = &mode->mode.ae_info;
+    unsigned int high = 0, low = 0;
+
+    for (size_t i = 0; mode->regs[i].addr || mode->regs[i].value; ++i) {
+        if (mode->regs[i].addr == 0x0041)
+            high = mode->regs[i].value;
+        if (mode->regs[i].addr == 0x0042)
+            low = mode->regs[i].value;
+    }
+
+    assert(mode->mode.width == 1920 && mode->mode.height == 1080);
+    assert(ae->cur_fps == 60);
+    assert(((high << 8) | low) == ae->frame_length);
+    assert(ae->frame_length == 1218);
+    assert(ae->cur_frame_length == ae->frame_length);
+    assert(ae->max_integraion_line == ae->frame_length - 1);
+    assert(ae->max_long_integraion_line == ae->frame_length - 1);
+    double fps = 1.0 / (ae->frame_length * ae->one_line_exp_time);
+    assert(fps >= 59.5 && fps <= 60.5);
+    return 0;
+}
+""")
+            program = root / "timing"
+            build = subprocess.run(
+                ["cc", "-I", str(VVCAM_PACKAGE / "include"), "-I", str(VVCAM_PACKAGE / "src"),
+                 str(source), "-o", str(program)],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            subprocess.run([str(program)], cwd=root, check=True, timeout=10)
 
 
 class VvcamReadinessTests(unittest.TestCase):
@@ -124,6 +172,89 @@ class VvcamBootTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("dpkg") and shutil.which("dpkg-deb"), "dpkg is needed")
 class DistributionDebTests(unittest.TestCase):
+    def test_vvcam_profile_files_are_installed_and_packaged_only_for_gc2093_uvc(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            workspace = Path(workspace)
+            for filename in (
+                "package/isp_media_server_debian",
+                "target/etc/vvcam/existing-config.xml",
+                "target/usr/lib/libvvcam.so",
+                "target/usr/lib/libv4l2-drm.so",
+                "target/usr/lib/libdisplay.so",
+                "target/usr/lib/libcrypt.so.2",
+                "target/usr/bin/v4l2-drm",
+                "target/usr/bin/adbd",
+                "target/usr/sbin/umtprd",
+                "target/lib/modules/6.6.36/updates/vvcam_isp_subdev.ko",
+            ):
+                path = workspace / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            tuning = "gc2093-1920x1080_auto.json"
+            uvc_tuning = "gc2093-1080p60_auto.json"
+            original = (VVCAM_PACKAGE / "configs" / tuning).read_bytes()
+            (workspace / "target/etc/vvcam" / tuning).write_bytes(original)
+            expected = json.loads(original)
+            adaptive_ae = next(entry for entry in expected["root"] if entry["classname"] == "AdaptiveAe")
+            self.assertEqual(adaptive_ae["antiFlikerMode"], 1)
+            adaptive_ae["antiFlikerMode"] = 2
+            (workspace / "images/deb").mkdir(parents=True)
+            makefile = workspace / "Makefile"
+            makefile.write_text(f"""\
+include $(PROFILE)
+include {OVERLAY}/package/helloworld_cmake/helloworldcmake.mk
+include {VVCAM_PACKAGE}/vvcam.mk
+VVCAM_PKGDIR = {VVCAM_PACKAGE}
+TARGET_DIR = target
+BINARIES_DIR = images
+PKG = vvcam
+INSTALL = install
+LOWERCASE = $(strip $(1))
+
+define sep
+
+
+endef
+
+.PHONY: package/install
+package/install:
+\t$(foreach hook,$(VVCAM_POST_INSTALL_TARGET_HOOKS),$(call $(hook))$(sep))
+""")
+            for profile, has_marker in ((GC2093_PROFILE, True), (CAMERA_PROFILE, False),
+                                        ("k230_canmv_01studio_emmc_defconfig", False)):
+                with self.subTest(profile=profile):
+                    subprocess.run(
+                        ["make", "--no-print-directory", "package/install",
+                         f"PROFILE={OVERLAY / 'configs' / profile}",
+                         f"BR2_ROOTFS_OVERLAY={OVERLAY / 'board/canaan/k230-soc/rootfs_overlay'}"],
+                        cwd=workspace, check=True, capture_output=True, text=True, timeout=10,
+                    )
+                    extracted = workspace / profile
+                    subprocess.run(
+                        ["dpkg-deb", "-x", "images/deb/k230-vvcam.deb", str(extracted)],
+                        cwd=workspace, check=True, capture_output=True, timeout=10,
+                    )
+                    for root in (workspace / "target", extracted):
+                        configs = root / "etc/vvcam"
+                        marker = configs / "uvc-profile"
+                        self.assertEqual((configs / tuning).read_bytes(), original)
+                        if has_marker:
+                            self.assertEqual(marker.read_bytes(), b"gc2093\n")
+                            self.assertEqual(json.loads((configs / uvc_tuning).read_text()), expected)
+                        else:
+                            self.assertFalse(marker.exists())
+                            self.assertFalse((configs / uvc_tuning).exists())
+                    control = workspace / f"{profile}-control"
+                    subprocess.run(
+                        ["dpkg-deb", "-e", "images/deb/k230-vvcam.deb", str(control)],
+                        cwd=workspace, check=True, capture_output=True, timeout=10,
+                    )
+                    conffiles = control / "conffiles"
+                    if has_marker:
+                        self.assertEqual(conffiles.read_text(), f"/etc/vvcam/{uvc_tuning}\n")
+                    else:
+                        self.assertFalse(conffiles.exists())
+
     def test_camera_packages_extract_once_with_local_precedence(self):
         with tempfile.TemporaryDirectory() as workspace:
             workspace = Path(workspace)
@@ -133,7 +264,7 @@ class DistributionDebTests(unittest.TestCase):
             archives = workspace / "archives"
             remote_archives = archives / "remote_deb"
             remote_archives.mkdir(parents=True)
-            for package in ("k230-vvcam", "k230-camera", "k230-opencv4", "test-unrelated"):
+            for package in ("k230-vvcam", "k230-camera", "k230-uvc-gadtet", "k230-opencv4", "test-unrelated"):
                 for source, version, parent in (("local", "2", archives), ("remote", "1", remote_archives)):
                     tree = workspace / f"{package}-{source}"
                     (tree / "DEBIAN").mkdir(parents=True)
@@ -143,14 +274,17 @@ class DistributionDebTests(unittest.TestCase):
                     )
                     (tree / "test").mkdir()
                     (tree / "test" / package).write_text(source)
-                    filename = f"{package}.deb" if source == "local" else f"{package}_{version}_all.deb"
+                    local_name = "k230-uvc-gadget" if package == "k230-uvc-gadtet" else package
+                    filename = f"{local_name}.deb" if source == "local" else f"{package}_{version}_all.deb"
                     subprocess.run(["dpkg-deb", "--build", str(tree), str(parent / filename)],
                                    check=True, capture_output=True)
 
             scenarios = (
-                ("debian", CAMERA_PROFILE, ("local", "remote"), 5),
-                ("ubuntu", CAMERA_PROFILE, ("local", "local"), 4),
-                ("debian", "k230_canmv_defconfig", ("remote", "remote"), 7),
+                ("debian", CAMERA_PROFILE, ("local", "remote"), 6),
+                ("ubuntu", CAMERA_PROFILE, ("local", "local"), 5),
+                ("debian", GC2093_PROFILE, ("local", "remote"), 6),
+                ("ubuntu", GC2093_PROFILE, ("local", "local"), 5),
+                ("debian", "k230_canmv_defconfig", ("remote", "remote"), 9),
             )
             for distro, profile, expected, extraction_count in scenarios:
                 with self.subTest(distro=distro, profile=profile):
@@ -176,7 +310,7 @@ extract_distribution_debs "$1" "$3"
                         check=True, capture_output=True, text=True,
                     )
                     installed = rootfs / "test"
-                    for package in ("k230-vvcam", "k230-camera"):
+                    for package in ("k230-vvcam", "k230-camera", "k230-uvc-gadtet"):
                         self.assertEqual((installed / package).read_text(), expected[0])
                     for package in ("k230-opencv4", "test-unrelated"):
                         self.assertEqual((installed / package).read_text(), expected[1])

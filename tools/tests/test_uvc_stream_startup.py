@@ -57,7 +57,7 @@ class StreamStartupTest(unittest.TestCase):
             (source / 'config.h').write_text('/* Host test configuration. */\n')
             for header in ('libavformat/avformat.h', 'libavcodec/avcodec.h',
                            'libavdevice/avdevice.h', 'libavutil/imgutils.h',
-                           'libavutil/opt.h'):
+                           'libavutil/opt.h', 'libavutil/time.h'):
                 path = source / header
                 path.parent.mkdir(exist_ok=True)
                 path.write_text('#include "uvc-startup-ffmpeg.h"\n')
@@ -82,6 +82,7 @@ class StreamStartupTest(unittest.TestCase):
         result = subprocess.run([str(self.binaries[legacy]), name],
                                 text=True, capture_output=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
 
     def test_previous_startup_queues_empty_buffers(self):
         self.run_scenario('legacy', legacy=True)
@@ -115,6 +116,28 @@ class StreamStartupTest(unittest.TestCase):
 
     def test_restart_after_stop_ignores_stale_wakes(self):
         self.run_scenario('restart')
+
+    def test_gc2093_default_uses_1080p60_and_encodes_each_frame(self):
+        result = self.run_scenario('gc2093-default')
+        self.assertIn('GC2093 UVC 1920x1080@60 elapsed_us=249000 raw=2 skipped=0 encoded=2',
+                      result.stderr)
+
+    def test_gc2093_lower_resolutions_encode_each_frame_at_60_fps(self):
+        for mode, dimensions in (('gc2093-720p60', '1280x720'),
+                                 ('gc2093-360p60', '640x360')):
+            with self.subTest(mode=mode):
+                result = self.run_scenario(mode)
+                self.assertIn(f'GC2093 UVC {dimensions}@60 elapsed_us=249000 '
+                              'raw=2 skipped=0 encoded=2', result.stderr)
+
+    def test_gc2093_compatibility_modes_drop_early_frames(self):
+        for mode, dimensions in (('gc2093-1080p30', '1920x1080'),
+                                 ('gc2093-720p30', '1280x720'),
+                                 ('gc2093-360p30', '640x360')):
+            with self.subTest(mode=mode):
+                result = self.run_scenario(mode)
+                self.assertIn(f'GC2093 UVC {dimensions}@30 elapsed_us=473000 '
+                              'raw=9 skipped=4 encoded=5', result.stderr)
 
     def test_wedged_encoder_has_bounded_failure_exit(self):
         result = subprocess.run([str(self.binaries[False]), 'wedged-encoder'],

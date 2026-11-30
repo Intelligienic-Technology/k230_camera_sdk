@@ -93,6 +93,7 @@ list-def list_def:
 	@echo "	k230_canmv_gt6700_defconfig           --gt6700 board"
 	@echo "	k230_canmv_01studio_emmc_defconfig    --01studio emmc board"
 	@echo "	k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig --EC2K230K1AI + MCM5M30M12F3 USB camera"
+	@echo "	k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig --EC2K230K1AI + MCM2M60M12F2 USB camera"
 	@echo ""
 
 
