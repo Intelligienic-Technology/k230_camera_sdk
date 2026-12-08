@@ -39,6 +39,49 @@ static _Thread_local int encoded_size, encoded_ready;
 static atomic_int reads, produced, eagain_reads;
 static int send_error, receive_wedged;
 static atomic_int receive_entered;
+#ifdef VPU_PACKET_EXTRA_MAX
+static int metadata_test;
+static int64_t metadata_pts;
+static const uint8_t app15[] = { 0xff, 0xef, 0, 4, 'A', 'I' };
+
+static void metadata_frame(void *context, uint8_t *y, uint8_t *uv,
+                           unsigned int width, unsigned int height, int64_t pts)
+{
+    assert(context == &metadata_pts);
+    assert(!pthread_equal(pthread_self(), main_thread));
+    assert(width == 1920 && height == 1080 && uv == y + width * height);
+    y[0] = 0xa5;
+    metadata_pts = pts;
+}
+
+static size_t metadata_extra(void *context, int64_t pts, uint8_t *extra)
+{
+    assert(context == &metadata_pts);
+    assert(!pthread_equal(pthread_self(), main_thread));
+    assert(pts == metadata_pts);
+    memcpy(extra, app15, sizeof(app15));
+    return sizeof(app15);
+}
+
+static size_t metadata_copy(uint8_t *dst, size_t capacity, const uint8_t *jpeg,
+                            size_t size, const uint8_t *extra, size_t extra_size)
+{
+    assert(pthread_equal(pthread_self(), main_thread));
+    assert(extra_size == sizeof(app15) && !memcmp(extra, app15, extra_size));
+    if (size + extra_size > capacity)
+        return 0;
+    memcpy(dst, jpeg, 2);
+    memcpy(dst + 2, extra, extra_size);
+    memcpy(dst + 2 + extra_size, jpeg + 2, size - 2);
+    return size + extra_size;
+}
+
+static const struct vpu_source_hooks metadata_hooks = {
+    .frame = metadata_frame,
+    .packet_extra = metadata_extra,
+    .copy_packet = metadata_copy,
+};
+#endif
 
 static void on_main(void) { assert(pthread_equal(pthread_self(), main_thread)); }
 static long long milliseconds(void)
@@ -192,6 +235,9 @@ int av_read_frame(AVFormatContext *ctx, AVPacket *packet)
 int avcodec_send_frame(AVCodecContext *ctx, AVFrame *frame)
 {
     if (send_error) return -EIO;
+#ifdef VPU_PACKET_EXTRA_MAX
+    if (metadata_test) assert(frame->data[0][0] == 0xa5);
+#endif
     encoded_pts = frame->pts;
     encoded_ready = 1;
     return 0;
@@ -260,7 +306,14 @@ int v4l2_queue_buffer(struct v4l2_device *dev, struct video_buffer *buf)
     unsigned char *jpeg = buf->mem;
     assert(jpeg[0] == 0xff && jpeg[1] == 0xd8);
     assert(jpeg[buf->bytesused - 2] == 0xff && jpeg[buf->bytesused - 1] == 0xd9);
-    for (unsigned int i = 2; i + 2 < buf->bytesused; i++) assert(jpeg[i] == 0x5a);
+    unsigned int body = 2;
+#ifdef VPU_PACKET_EXTRA_MAX
+    if (metadata_test && qbuf_count == 1) {
+        assert(!memcmp(jpeg + body, app15, sizeof(app15)));
+        body += sizeof(app15);
+    }
+#endif
+    for (unsigned int i = body; i + 2 < buf->bytesused; i++) assert(jpeg[i] == 0x5a);
     if (!use_gc2093_profile)
         assert(buf->timestamp.tv_sec == 1 && buf->timestamp.tv_usec == 234567);
 #endif
@@ -314,6 +367,68 @@ static void wait_produced(int expected)
     assert(atomic_load(&produced) >= expected);
 }
 
+#ifdef VPU_PACKET_EXTRA_MAX
+static long long remaining_stream_timer_ms(void)
+{
+    struct itimerspec timer;
+    assert(timerfd_gettime(stream->startup_fd, &timer) == 0);
+    return timer.it_value.tv_sec * 1000LL + timer.it_value.tv_nsec / 1000000;
+}
+
+static void arm_short_stream_timer(long nanoseconds)
+{
+    struct itimerspec timer = { .it_value.tv_nsec = nanoseconds };
+    assert(timerfd_settime(stream->startup_fd, 0, &timer, NULL) == 0);
+}
+
+static void verify_progress_timer(int watched, int stop_stream)
+{
+    long long remaining = remaining_stream_timer_ms();
+    assert(remaining > 9000 && remaining <= 10000);
+    provide_frame(31);
+    wait_qbuf(1);
+    assert(!stream_on_count && remaining_stream_timer_ms() > 8000);
+    provide_frame(47);
+    wait_qbuf(2);
+    assert(stream_on_count == 1);
+
+    remaining = remaining_stream_timer_ms();
+    if (watched) {
+        assert(remaining > 2000 && remaining <= 3000);
+        /* Move the deadline near enough to distinguish a USB completion's
+         * refresh without introducing a real multi-second wait. */
+        arm_short_stream_timer(900000000);
+    } else {
+        assert(!remaining);
+    }
+    complete_index = 0;
+    pump_once();
+    assert(complete_index == -1 && !event_loop.done);
+    remaining = remaining_stream_timer_ms();
+    if (!watched) {
+        assert(!remaining);
+        return;
+    }
+    assert(remaining > 2000 && remaining <= 3000);
+
+    if (stop_stream) {
+        /* Leave a progress expiration waiting on the event loop at stop. */
+        arm_short_stream_timer(1);
+        uvc_stream_enable(stream, 0);
+        assert(!remaining_stream_timer_ms() && stream_off_count == 1);
+        pump_for(20);
+        assert(!event_loop.done);
+        uvc_stream_enable(stream, 1);
+        remaining = remaining_stream_timer_ms();
+        assert(remaining > 9000 && remaining <= 10000);
+    } else {
+        arm_short_stream_timer(10000000);
+        pump_for(100);
+        assert(event_loop.done && stream->vpu_failed && qbuf_count == 2);
+    }
+}
+#endif
+
 #define GC2093_FAST_FRAME_INTERVAL 166666U
 
 static void setup(void)
@@ -321,9 +436,12 @@ static void setup(void)
     static unsigned int gc2093_intervals[] = { GC2093_FAST_FRAME_INTERVAL, 333333 };
     static unsigned int legacy_intervals[] = { 333333 };
     static struct uvc_function_config_frame frames[] = {
-        { 1, 1920, 1080, 2, gc2093_intervals },
-        { 2, 1280, 720, 2, gc2093_intervals },
-        { 3, 640, 360, 2, gc2093_intervals },
+        { .index = 1, .width = 1920, .height = 1080,
+          .num_intervals = 2, .intervals = gc2093_intervals },
+        { .index = 2, .width = 1280, .height = 720,
+          .num_intervals = 2, .intervals = gc2093_intervals },
+        { .index = 3, .width = 640, .height = 360,
+          .num_intervals = 2, .intervals = gc2093_intervals },
     };
     static struct uvc_function_config_format format = {
         .index = 1, .fcc = V4L2_PIX_FMT_MJPEG, .num_frames = 3, .frames = frames,
@@ -333,10 +451,12 @@ static void setup(void)
     };
 
     if (!use_gc2093_profile) {
-        frames[0] = (struct uvc_function_config_frame){ 1, 8, 8, 1, legacy_intervals };
+        frames[0] = (struct uvc_function_config_frame){
+            .index = 1, .width = 8, .height = 8, .num_intervals = 1,
+            .intervals = legacy_intervals,
+        };
         format.num_frames = 1;
     }
-
     main_thread = pthread_self();
     sink.fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); assert(sink.fd >= 0);
     events_init(&event_loop);
@@ -344,6 +464,10 @@ static void setup(void)
     vpu_source_init(source, &event_loop);
     stream = uvc_stream_new("host-usb"); assert(stream);
     uvc_stream_set_event_handler(stream, &event_loop);
+#ifdef VPU_PACKET_EXTRA_MAX
+    if (metadata_test)
+        uvc_stream_set_mjpeg_overhead(stream, VPU_PACKET_EXTRA_MAX);
+#endif
     uvc_stream_set_video_source(stream, source);
     uvc_stream_init_uvc(stream, &config);
     if (!use_gc2093_profile) {
@@ -412,12 +536,81 @@ static void verify_gc2093_frames(void)
 }
 #endif
 
+#ifdef UVC_AI_CONTROL_SIZE
+static void exchange_control(void *context, const uint8_t request[60], uint8_t reply[60])
+{
+    unsigned int *calls = context;
+    ++*calls;
+    memcpy(reply, request, 60);
+    reply[59] = 0x5a;
+}
+
+static void verify_ai_control(void)
+{
+    struct usb_ctrlrequest req = {
+        .bRequestType = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+        .wIndex = 4 << 8, .wValue = 1 << 8, .bRequest = UVC_GET_LEN, .wLength = 2,
+    };
+    struct uvc_request_data resp = { .length = -EL2HLT };
+    struct uvc_request_data data = { .length = 60, .data = { 1, 3 } };
+    unsigned int calls = 0;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length < 0);
+    uvc_stream_set_ai_control(stream, exchange_control, &calls);
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length == 2 && resp.data[0] == 60 && resp.data[1] == 0);
+    req.bRequest = UVC_GET_INFO;
+    req.wLength = 1;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length == 1 && resp.data[0] == 3);
+
+    req.bRequestType &= ~USB_DIR_IN;
+    req.bRequest = UVC_SET_CUR;
+    req.wLength = 60;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length == 60);
+    uvc_events_process_data(stream->uvc, &data);
+    assert(calls == 2);
+    req.bRequestType |= USB_DIR_IN;
+    req.bRequest = UVC_GET_CUR;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length == 60 && resp.data[1] == 3 && resp.data[59] == 0x5a);
+    assert(!stream->uvc->commit_applied);
+
+    req.bRequestType &= ~USB_DIR_IN;
+    req.bRequest = UVC_SET_CUR;
+    req.wLength = 59;
+    resp.length = -EL2HLT;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length < 0 && !stream->uvc->ai_set_pending);
+    req.wLength = 60;
+    req.wValue = 2 << 8;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    assert(resp.length < 0 && !stream->uvc->ai_set_pending);
+    req.wValue = 1 << 8;
+    uvc_events_process_setup(stream->uvc, &req, &resp);
+    data.length = 59;
+    uvc_events_process_data(stream->uvc, &data);
+    assert(calls == 2 && !stream->uvc->ai_set_pending);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     const char *scenario = argv[1];
     use_gc2093_profile = !strncmp(scenario, "gc2093-", 7);
+#ifdef VPU_PACKET_EXTRA_MAX
+    metadata_test = !strcmp(scenario, "gc2093-metadata");
+#endif
     setup();
+#ifdef UVC_AI_CONTROL_SIZE
+    if (!strcmp(scenario, "ai-control")) {
+        verify_ai_control();
+        teardown();
+        return 0;
+    }
+#endif
 #if LEGACY_STARTUP
     /* Keep the legacy worker's FFmpeg boundary interruptible for teardown;
      * the QBUF regression itself runs entirely unchanged production code. */
@@ -436,7 +629,7 @@ int main(int argc, char **argv)
     if (use_gc2093_profile) {
         unsigned int frame = 1;
         unsigned int interval = GC2093_FAST_FRAME_INTERVAL;
-        if (strcmp(scenario, "gc2093-default")) {
+        if (strcmp(scenario, "gc2093-default") && strcmp(scenario, "gc2093-metadata")) {
             unsigned int height;
             unsigned int fps;
             assert(sscanf(scenario, "gc2093-%up%u", &height, &fps) == 2);
@@ -450,6 +643,15 @@ int main(int argc, char **argv)
         assert(stream->uvc->commit.bFrameIndex == frame);
         assert(stream->uvc->commit.dwFrameInterval == interval);
     }
+#ifdef VPU_PACKET_EXTRA_MAX
+    if (metadata_test) {
+        assert(stream->uvc->commit.dwMaxVideoFrameSize == 1920 * 1080 * 2 + VPU_PACKET_EXTRA_MAX);
+        vpu_source_set_hooks(source, &metadata_hooks, &metadata_pts);
+    }
+    const int progress_test = !strncmp(scenario, "progress-", 9);
+    if (progress_test)
+        uvc_stream_watch_progress(stream);
+#endif
     uvc_stream_enable(stream, 1);
     assert(qbuf_count == 0 && stream_on_count == 0);
     struct vpu_source *vpu = to_vpu_source(source);
@@ -458,7 +660,20 @@ int main(int argc, char **argv)
         assert(vpu->set_width == (frame == 1 ? 1920 : frame == 2 ? 1280 : 640));
         assert(vpu->set_height == (frame == 1 ? 1080 : frame == 2 ? 720 : 360));
         assert(vpu->frame_rate == negotiated_gc2093_fps);
-        verify_gc2093_frames();
+#ifdef VPU_PACKET_EXTRA_MAX
+        if (metadata_test) {
+            provide_timed_frame(31, 1234000);
+            provide_timed_frame(127, 1249000);
+            wait_qbuf(2);
+            assert(lengths[0] == 31 + sizeof(app15) && lengths[1] == 127);
+            assert(timestamps[0] == 1234000 && timestamps[1] == 1249000);
+        } else
+#endif
+            verify_gc2093_frames();
+#ifdef VPU_PACKET_EXTRA_MAX
+    } else if (progress_test || !strcmp(scenario, "legacy-no-progress")) {
+        verify_progress_timer(progress_test, !strcmp(scenario, "progress-streamoff"));
+#endif
     } else if (!strcmp(scenario, "wedged-encoder")) {
         provide_frame(32);
         long long until = milliseconds() + 1000;

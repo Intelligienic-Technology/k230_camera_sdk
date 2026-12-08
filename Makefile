@@ -4,26 +4,47 @@ BR_NAME = buildroot-2025.02.1
 BR_SRC_DIR = output/$(BR_NAME)
 BR_OVERLAY_DIR = buildroot-overlay
 
+preview_goals := preview-ubuntu preview-windows preview-release
+host_only_goals := $(and $(MAKECMDGOALS),$(if $(filter-out toolchain_and_depend $(preview_goals),$(MAKECMDGOALS)),,yes))
+
 export FORCE_UNSAFE_CONFIGURE := 1
 
+ifeq ($(host_only_goals),)
 export BR2_PRIMARY_SITE ?= $(shell \
 	if curl --output /dev/null --silent --head --fail https://ai.b-bug.org/k230/downloads/dl ;then  \
 	echo "https://ai.b-bug.org/k230/downloads/dl";\
 	else \
 	echo "https://download.kendryte.com/k230/downloads/dl";\
 	fi ;)
+endif
 
 
-# Host setup does not need board selection or persistent configuration.
-ifeq ($(strip $(MAKECMDGOALS)),toolchain_and_depend)
+camera_defconfigs := k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig \
+                     k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig
+retired_camera_defconfigs := $(patsubst k230_%,k230_canmv_%,$(camera_defconfigs))
+
+define check_camera_defconfig
+$(foreach profile,$(filter $(retired_camera_defconfigs),$(1)),\
+  $(error USB camera defconfig '$(profile)' was renamed. Run make CONF=$(patsubst k230_canmv_%,k230_%,$(profile))))
+endef
+
+# Host-only goals do not need board selection or persistent configuration.
+ifneq ($(host_only_goals),)
 CONF ?= k230_canmv_defconfig
 else
+$(call check_camera_defconfig,$(MAKECMDGOALS))
 ifeq ("$(origin CONF)", "command line")
+$(call check_camera_defconfig,$(CONF))
 $(shell echo CONF=$(CONF)>.last_conf;)
+include .last_conf
 else
 $(shell [ -f .last_conf ] || ( echo CONF=k230_canmv_defconfig>.last_conf;) )
-endif
 include .last_conf
+# A standalone camera defconfig target selects and configures its own profile.
+ifeq ($(and $(filter $(camera_defconfigs),$(MAKECMDGOALS)),$(filter 1,$(words $(MAKECMDGOALS)))),)
+$(call check_camera_defconfig,$(CONF))
+endif
+endif
 endif
 BRW_BUILD_DIR = $(CURDIR)/output/$(CONF)
 
@@ -49,6 +70,29 @@ dl:   $(BRW_BUILD_DIR)/.config
 .PHONY:toolchain_and_depend
 toolchain_and_depend:
 	@tools/install_toolchain_and_depend.sh
+
+export PREVIEW_FFMPEG_SOURCE ?= dl/ffmpeg/ffmpeg-4.4.4.tar.xz
+export PREVIEW_LINUX_PYTHON ?= .venv-host-preview/bin/python
+export PREVIEW_OUTPUT ?= output/host-preview
+export PREVIEW_LINUX_NOTICES PREVIEW_WINDOWS_PYTHON PREVIEW_WINDOWS_NOTICES PREVIEW_WINE9_COMPAT
+
+.PHONY: $(preview_goals)
+preview-ubuntu:
+	@bash tools/host-packaging/build-preview-ubuntu.sh
+
+preview-windows:
+	@bash tools/host-packaging/build-preview-windows.sh
+
+preview-release: preview-ubuntu preview-windows
+	@"$$PREVIEW_LINUX_PYTHON" tools/host-packaging/preview-checksums.py
+
+ifneq ($(filter preview-release,$(MAKECMDGOALS)),)
+# Clear the previous manifest before either build, including under make -j.
+.PHONY: preview-clear-checksums
+preview-ubuntu preview-windows: | preview-clear-checksums
+preview-clear-checksums:
+	@rm -f -- "$${PREVIEW_OUTPUT:?Set PREVIEW_OUTPUT}/SHA256SUMS"
+endif
 
 .PHONY:help
 help:sync
@@ -92,8 +136,8 @@ list-def list_def:
 	@echo "	k230_evb_defconfig                    --k230 evb board"
 	@echo "	k230_canmv_gt6700_defconfig           --gt6700 board"
 	@echo "	k230_canmv_01studio_emmc_defconfig    --01studio emmc board"
-	@echo "	k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig --EC2K230K1AI + MCM5M30M12F3 USB camera"
-	@echo "	k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig --EC2K230K1AI + MCM2M60M12F2 USB camera"
+	@echo "	k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig --EC2K230K1AI + MCM5M30M12F3 USB camera"
+	@echo "	k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig --EC2K230K1AI + MCM2M60M12F2 USB camera"
 	@echo ""
 
 
@@ -101,10 +145,11 @@ list-def list_def:
 
 .PHONY:sync
 sync:
-	make -f tools/sync.mk sync   BR_SRC_DIR=$(BR_SRC_DIR)  BR_OVERLAY_DIR=$(BR_OVERLAY_DIR)  BR_NAME=$(BR_NAME)
+	make -f tools/sync.mk sync BR_SRC_DIR=$(BR_SRC_DIR) BR_OVERLAY_DIR=$(BR_OVERLAY_DIR) BR_NAME=$(BR_NAME) \
+		RETIRED_DEFCONFIGS="$(retired_camera_defconfigs)"
 
 this-makefile := $(lastword $(MAKEFILE_LIST))  all dl help  savedefconfig  sync  %_defconfig  \
-				 debian ubuntu openouler  debian_rootfs ubuntu_rootfs list_def list-def  toolchain_and_depend buildroot ddr_test_img_%
+				 debian ubuntu openouler  debian_rootfs ubuntu_rootfs list_def list-def  toolchain_and_depend buildroot ddr_test_img_% $(preview_goals)
 $(filter-out $(this-makefile) , $(MAKECMDGOALS)):	$(BRW_BUILD_DIR)/.config
 	[ -d $(BRW_BUILD_DIR) ] && make -C $(BRW_BUILD_DIR) $@ BR2_PRIMARY_SITE=$(BR2_PRIMARY_SITE)
 	@( if [ $@ = linux-savedefconfig ];then \

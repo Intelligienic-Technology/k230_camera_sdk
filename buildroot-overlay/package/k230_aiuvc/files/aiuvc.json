@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "model": "yolov8n",
+  "classes": "all",
+  "confidence_threshold": 0.35,
+  "ai_enabled": true,
+  "overlay_enabled": true,
+  "metadata_enabled": true
+}

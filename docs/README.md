@@ -9,7 +9,7 @@ sudo make toolchain_and_depend
 #The above command will install GCC and the SDK's dependent packages. For details, refer to the tools/install_toolchain_and_depend.sh file
 ```
 
-> - This SDK has been verified on Ubuntu 22.04 and 24.04, and other versions may have compilation issues.
+> - Cross-compilation has been verified on Ubuntu 22.04 and 24.04. Ubuntu 20.04 is unverified.
 > - Only the k230d_canmv_ilp32_defconfig requires additional manual installation(see command below) of the rv64ilp32 toolchain:
 >
 >   ```bash

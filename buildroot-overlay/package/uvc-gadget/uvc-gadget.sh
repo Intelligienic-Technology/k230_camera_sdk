@@ -54,7 +54,7 @@ create_frame() {
 
         mjpeg)
             # Match the encoded source capacity; reserve space for complete frames.
-            frame_bytes=$(( WIDTH * HEIGHT * 2 ))
+            frame_bytes=$(( WIDTH * HEIGHT * 2 + ${packet_extra_bytes:-0} ))
             default_rate=$(( (10000000 + default_interval / 2) / default_interval ))
             echo "$frame_bytes" > "$wdir/dwMaxVideoFrameBufferSize"
             echo "$(( frame_bytes * 8 * default_rate ))" > "$wdir/dwMaxBitRate"
@@ -87,6 +87,7 @@ cleanup_uvc_gadget() {
         if [ -L "$link" ]; then rm "$link" || result=1; fi
     done
     for dir in "$FUNCTION/streaming/header/h" \
+        "$FUNCTION/control/extensions/aiuvc" \
         "$FUNCTION/streaming/mjpeg/mjpeg/360p" \
         "$FUNCTION/streaming/mjpeg/mjpeg/720p" \
         "$FUNCTION/streaming/mjpeg/mjpeg/1080p" \
@@ -167,6 +168,19 @@ start_uvc_gadget() (
     echo 4 > $FUNCTION/streaming_maxburst
     echo "k230 linux uvc" > $FUNCTION/function_name
 
+    if [ "$1" = aiuvc-metadata ]; then
+        # Processing unit (2) -> mailbox XU (4) -> output terminal (3).
+        xu="$FUNCTION/control/extensions/aiuvc"
+        mkdir "$xu"
+        [ "$(cat "$xu/bUnitID")" = 4 ]
+        echo 2 > "$xu/baSourceID"
+        echo 1 > "$xu/bNumControls"
+        echo 1 > "$xu/bmControls"
+        # GUID 3cb7b1a4-2f78-4e6c-9b8c-54aa8371ce20 in USB byte order.
+        printf '\244\261\267\074\170\057\154\116\233\214\124\252\203\161\316\040' > "$xu/guidExtensionCode"
+        cat "$xu/bUnitID" > "$FUNCTION/control/terminal/output/default/bSourceID"
+    fi
+
     # 4. 创建帧描述符 (MJPEG format)
     if [ -f "$UVC_PROFILE" ] && [ "$(cat "$UVC_PROFILE")" = gc2093 ]; then
         create_frame 1920 1080 mjpeg mjpeg "$GC2093_FAST_FRAME_INTERVAL" "$FRAME_INTERVAL_30_FPS"
@@ -241,7 +255,12 @@ case "$1" in
         start_uvc_gadget
         ;;
     start-managed)
-        start_uvc_gadget
+        case "${2:-}" in
+            "") ;;
+            aiuvc-metadata) packet_extra_bytes=4100 ;;
+            *) exit 2 ;;
+        esac
+        start_uvc_gadget "$2"
         ;;
     cleanup)
         cleanup_uvc_gadget

@@ -11,24 +11,34 @@ build_cameras:
   stage: approve
   when: manual
   allow_failure: false
+
   image:
     name: k230-build:ubuntu24.04-xuantie3.0.2-packaging
     pull_policy: never
   tags:
     - k230-build
+
   variables:
     GIT_STRATEGY: none
+
   script:
     - echo "Camera builds approved."
 
 .k230-camera-build:
   stage: build
+  needs:
+    - job: build_cameras
+      artifacts: false
+  when: on_success
+  allow_failure: false
+
   image:
     name: k230-build:ubuntu24.04-xuantie3.0.2-packaging
     pull_policy: never
   tags:
     - k230-build
   timeout: 4 hours
+
   variables:
     GIT_STRATEGY: clone
     FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR: "true"
@@ -59,10 +69,10 @@ build_cameras:
     - |
       images="output/$K230_DEFCONFIG/images"
       gzip -t "$images/debian.img.gz" "$images/ubuntu.img.gz"
-      mkdir -p dist
-      mv "$images/debian.img.gz" "$images/ubuntu.img.gz" dist/
+      mkdir -p "$K230_DEFCONFIG"
+      mv "$images/debian.img.gz" "$images/ubuntu.img.gz" "$K230_DEFCONFIG/"
       (
-        cd dist
+        cd "$K230_DEFCONFIG"
         sha256sum debian.img.gz ubuntu.img.gz | tee SHA256SUMS
         ls -lh debian.img.gz ubuntu.img.gz
       )
@@ -71,7 +81,7 @@ build_cameras:
     when: always
     expire_in: 7 days
     paths:
-      - dist/
+      - "${K230_DEFCONFIG}/"
       - build.log
       - debian-package.log
       - ubuntu-package.log
@@ -82,12 +92,60 @@ build_cameras:
       - dl/
     policy: pull-push
 
-k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
+k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig:
   extends: .k230-camera-build
-  variables:
-    K230_DEFCONFIG: k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig
 
-k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig:
-  extends: .k230-camera-build
   variables:
-    K230_DEFCONFIG: k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig
+    K230_DEFCONFIG: k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig
+
+k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig:
+  extends: .k230-camera-build
+
+  variables:
+    K230_DEFCONFIG: k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig
+
+build_host_preview:
+  stage: build
+  needs:
+    - job: build_cameras
+      artifacts: false
+  when: on_success
+  allow_failure: true
+
+  image:
+    name: k230-build:ubuntu24.04-host-preview
+    pull_policy: never
+  tags:
+    - k230-build
+
+  variables:
+    GIT_STRATEGY: clone
+    PREVIEW_FFMPEG_SOURCE: /opt/k230-preview/ffmpeg-4.4.4.tar.xz
+    PREVIEW_LINUX_PYTHON: /opt/k230-preview/linux/bin/python
+    PREVIEW_WINDOWS_PYTHON: /opt/k230-preview/windows/python.exe
+    PREVIEW_LINUX_NOTICES: /opt/k230-preview/notices/linux
+    PREVIEW_WINDOWS_NOTICES: /opt/k230-preview/notices/windows
+    PREVIEW_OUTPUT: host-preview
+
+  script:
+    - |
+      export TMPDIR="$CI_PROJECT_DIR/.preview-tmp"
+      export XDG_CACHE_HOME="$TMPDIR/cache"
+      mkdir -p "$TMPDIR"
+      echo "Building portable previews. Full output is in host-preview-build.log."
+      make preview-release > host-preview-build.log 2>&1 || {
+        status=$?
+        tail -c 32768 host-preview-build.log
+        exit "$status"
+      }
+      cd "$PREVIEW_OUTPUT"
+      sha256sum -c SHA256SUMS
+
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - host-preview/K230-Camera-Preview-v*-ubuntu24.04-x86_64.tar.gz
+      - host-preview/K230-Camera-Preview-v*-windows-x64.zip
+      - host-preview/SHA256SUMS
+      - host-preview-build.log

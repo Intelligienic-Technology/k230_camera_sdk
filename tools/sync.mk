@@ -22,8 +22,10 @@ $(BR_SRC_DIR)/.download_extract:
 	@touch $@
 
 # $(error $(BR_OVERLAY_FS))
-$(BR_SRC_DIR)/.overlay_sync: $(BR_SRC_DIR)/.download_extract $(BR_OVERLAY_FS)
+# File renames can preserve mtimes. Track additions and removals in configs/.
+$(BR_SRC_DIR)/.overlay_sync: tools/sync.mk $(BR_SRC_DIR)/.download_extract $(BR_OVERLAY_DIR)/configs $(BR_OVERLAY_FS)
 	rsync -a  $(BR_OVERLAY_DIR)/ $(BR_SRC_DIR)/ --exclude "*-overlay"  --exclude "linux-6.6.22"
+	rm -f -- $(addprefix $(BR_SRC_DIR)/configs/,$(RETIRED_DEFCONFIGS))
 	@touch $@
 
 output/.uboot_overlay_sync:$(UBOOT_OVERLAY_FS)

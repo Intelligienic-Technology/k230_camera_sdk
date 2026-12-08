@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-K230_CAMERA_VERSION = 1.1
+K230_CAMERA_VERSION = 1.2
 K230_CAMERA_SITE = $(K230_CAMERA_PKGDIR)/files
 K230_CAMERA_SITE_METHOD = local
 K230_CAMERA_DEPENDENCIES = vvcam uvc-gadget bash coreutils psmisc util-linux ffmpeg

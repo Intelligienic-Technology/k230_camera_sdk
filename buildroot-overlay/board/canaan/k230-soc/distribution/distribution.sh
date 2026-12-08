@@ -126,7 +126,8 @@ extract_distribution_debs() {
 
     if camera_is_profile "$BRW_BUILD_DIR"; then
         camera_archives=("${deb_dir}/k230-vvcam.deb" "${deb_dir}/k230-camera.deb"
-                         "${deb_dir}/k230-uvc-gadget.deb")
+                         "${deb_dir}/k230-uvc-gadget.deb" "${deb_dir}/k230-ai-models.deb"
+                         "${deb_dir}/k230-aiuvc.deb")
     fi
 
     for deb_file in "${archives[@]}"; do
@@ -138,7 +139,7 @@ extract_distribution_debs() {
         if (( ${#camera_archives[@]} )); then
             package=$(dpkg-deb -f "$deb_file" Package)
             case "$package" in
-                k230-vvcam|k230-camera|k230-uvc-gadtet) continue ;;
+                k230-vvcam|k230-camera|k230-uvc-gadtet|k230-ai-models|k230-aiuvc) continue ;;
             esac
         fi
         dpkg -x "$deb_file" "${rootfs}/"
@@ -155,6 +156,11 @@ configure_vvcam_boot() {
     local rootfs="$1"
     if camera_is_profile "$BRW_BUILD_DIR"; then
         "${rootfs}/etc/vvcam/enable-vvcam-drivers.sh" "${rootfs}"
+        # Packages are extracted with dpkg -x, which does not enable units.
+        # Use a relative link so it resolves inside the installed image.
+        test -f "${rootfs}/usr/lib/systemd/system/k230-aiuvc.service"
+        ln -sfn ../../../../usr/lib/systemd/system/k230-aiuvc.service \
+            "${rootfs}/etc/systemd/system/multi-user.target.wants/k230-aiuvc.service"
     else
         mkdir -p "${rootfs}/etc/systemd/system/basic.target.wants/"
         ln -sf /etc/systemd/system/vvcam.service "${rootfs}/etc/systemd/system/basic.target.wants/vvcam.service"

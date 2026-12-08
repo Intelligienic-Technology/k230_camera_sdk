@@ -122,6 +122,23 @@ class StreamStartupTest(unittest.TestCase):
         self.assertIn('GC2093 UVC 1920x1080@60 elapsed_us=249000 raw=2 skipped=0 encoded=2',
                       result.stderr)
 
+    def test_native_hooks_preserve_packet_pts_and_fall_back_without_extra_space(self):
+        self.run_scenario('gc2093-metadata')
+
+    def test_ai_extension_unit_mailbox(self):
+        self.run_scenario('ai-control')
+
+    def test_aiuvc_watchdog_refreshes_and_times_out_active_stream(self):
+        result = self.run_scenario('progress-timeout')
+        self.assertIn('USB frame progress timeout (3 seconds)', result.stderr)
+
+    def test_aiuvc_streamoff_disarms_watchdog_and_next_start_has_full_timeout(self):
+        result = self.run_scenario('progress-streamoff')
+        self.assertNotIn('progress timeout', result.stderr)
+
+    def test_legacy_camera_keeps_startup_timeout_without_active_watchdog(self):
+        self.run_scenario('legacy-no-progress')
+
     def test_gc2093_lower_resolutions_encode_each_frame_at_60_fps(self):
         for mode, dimensions in (('gc2093-720p60', '1280x720'),
                                  ('gc2093-360p60', '640x360')):

@@ -1,0 +1,484 @@
+Subject: [PATCH] Add native VPU frame and packet hooks for AIUVC
+
+Keep sensor setup and rate pacing in the shared source. Match packet extras
+by the caller-provided hook and copy them into the borrowed UVC buffer.
+
+--- a/include/uvcgadget/meson.build
++++ b/include/uvcgadget/meson.build
+@@ -9,6 +9,7 @@
+   'timer.h',
+   'v4l2-source.h',
+   'video-source.h',
++  'vpu-source.h',
+   'mjpeg_encoder.hpp',
+   ])
+ 
+--- a/include/uvcgadget/vpu-source.h
++++ b/include/uvcgadget/vpu-source.h
+@@ -7,6 +7,9 @@
+ 
+ #ifndef __VPU_SOURCE_H__
+ #define __VPU_SOURCE_H__
++
++#include <stddef.h>
++#include <stdint.h>
+ 
+ #include "video-source.h"
+ 
+@@ -21,7 +24,25 @@
+  */
+ 
+ struct video_source *vpu_source_create(const char *camera_device);
++/*
++ * Hooks are configured before use. The VPU thread owns start, frame and
++ * packet_extra. The event-loop thread owns copy_packet and borrows the
++ * payload until it returns. Each callback is optional.
++ */
++#define VPU_PACKET_EXTRA_MAX 4100
++struct vpu_source_hooks {
++	void (*start)(void *context, unsigned int width, unsigned int height);
++	void (*frame)(void *context, uint8_t *y, uint8_t *uv,
++		      unsigned int width, unsigned int height, int64_t pts);
++	size_t (*packet_extra)(void *context, int64_t pts, uint8_t *extra);
++	size_t (*copy_packet)(uint8_t *dst, size_t capacity, const uint8_t *jpeg,
++			      size_t size, const uint8_t *extra, size_t extra_size);
++};
++
++void vpu_source_set_hooks(struct video_source *src,
++			  const struct vpu_source_hooks *hooks, void *context);
++int vpu_source_probe(struct video_source *src);
+ int vpu_source_is_gc2093(struct video_source *src);
+-void vpu_source_init(struct video_source *src, struct events *events);
++int vpu_source_init(struct video_source *src, struct events *events);
+ 
+ #endif /* __VPU_SOURCE_H__ */
+--- a/lib/uvc.c
++++ b/lib/uvc.c
+@@ -38,6 +38,7 @@
+ 
+ 	int commit_applied;
+ 	int gc2093;
++	unsigned int mjpeg_overhead;
+ };
+ 
+ static const char *uvc_request_names[] = {
+@@ -166,8 +167,10 @@
+ 	 * to ensure the buffer size calculations are done correctly.
+ 	 */
+ 	switch (format->fcc) {
++	case V4L2_PIX_FMT_MJPEG:
++		ctrl->dwMaxVideoFrameSize = frame->width * frame->height * 2 + dev->mjpeg_overhead;
++		break;
+ 	case V4L2_PIX_FMT_YUYV:
+-	case V4L2_PIX_FMT_MJPEG:
+ 		ctrl->dwMaxVideoFrameSize = frame->width * frame->height * 2;
+ 		break;
+ 	}
+@@ -436,9 +439,18 @@
+  * Initialization and setup
+  */
+ 
+-void uvc_events_init(struct uvc_device *dev, struct events *events)
++void uvc_set_mjpeg_overhead(struct uvc_device *dev, unsigned int bytes)
++{
++	dev->mjpeg_overhead = bytes;
++}
++
++int uvc_events_init(struct uvc_device *dev, struct events *events)
+ {
+ 	struct v4l2_event_subscription sub;
++	int fd = dev->vdev->fd;
++
++	if (fd < 0 || fd >= FD_SETSIZE)
++		return -EMFILE;
+ 
+ 	/* Default to the minimum values. */
+ 	uvc_fill_streaming_control(dev, &dev->probe, 1, 1, 0);
+@@ -446,16 +458,21 @@
+ 
+ 	memset(&sub, 0, sizeof sub);
+ 	sub.type = UVC_EVENT_SETUP;
+-	ioctl(dev->vdev->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
++	if (ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) < 0)
++		return -errno;
+ 	sub.type = UVC_EVENT_DATA;
+-	ioctl(dev->vdev->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
++	if (ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) < 0)
++		return -errno;
+ 	sub.type = UVC_EVENT_STREAMON;
+-	ioctl(dev->vdev->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
++	if (ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) < 0)
++		return -errno;
+ 	sub.type = UVC_EVENT_STREAMOFF;
+-	ioctl(dev->vdev->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
++	if (ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, &sub) < 0)
++		return -errno;
+ 
+ 	events_watch_fd(events, dev->vdev->fd, EVENT_EXCEPTION,
+ 			uvc_events_process, dev);
++	return FD_ISSET(fd, &events->efds) ? 0 : -ENOMEM;
+ }
+ 
+ void uvc_set_config(struct uvc_device *dev, struct uvc_function_config *fc)
+--- a/lib/uvc.h
++++ b/lib/uvc.h
+@@ -18,7 +18,8 @@
+ 
+ struct uvc_device *uvc_open(const char *devname, struct uvc_stream *stream);
+ void uvc_close(struct uvc_device *dev);
+-void uvc_events_init(struct uvc_device *dev, struct events *events);
++void uvc_set_mjpeg_overhead(struct uvc_device *dev, unsigned int bytes);
++int uvc_events_init(struct uvc_device *dev, struct events *events);
+ void uvc_set_config(struct uvc_device *dev, struct uvc_function_config *fc);
+ void uvc_set_gc2093(struct uvc_device *dev, int gc2093);
+ int uvc_apply_default_format(struct uvc_device *dev);
+--- a/include/uvcgadget/stream.h
++++ b/include/uvcgadget/stream.h
+@@ -47,7 +47,7 @@
+  * already running, all initialization steps required to handle events must be
+  * fully performed before calling this function.
+  */
+-void uvc_stream_init_uvc(struct uvc_stream *stream,
++int uvc_stream_init_uvc(struct uvc_stream *stream,
+ 			 struct uvc_function_config *fc);
+ 
+ /*
+@@ -60,6 +60,12 @@
+  */
+ void uvc_stream_set_event_handler(struct uvc_stream *stream,
+ 				  struct events *events);
++
++/* Recover a supervised camera if USB stops consuming an active MJPEG stream. */
++void uvc_stream_watch_progress(struct uvc_stream *stream);
++
++/* Match the extra MJPEG capacity already configured in the USB descriptors. */
++void uvc_stream_set_mjpeg_overhead(struct uvc_stream *stream, unsigned int bytes);
+ 
+ void uvc_stream_set_video_source(struct uvc_stream *stream,
+ 				 struct video_source *src);
+--- a/lib/stream.c
++++ b/lib/stream.c
+@@ -46,6 +46,8 @@
+ 	int source_started;
+ 	int sink_started;
+ 	int sink_watched;
++	int watch_progress;
++	unsigned long delivered;
+ 	unsigned int primed_count;
+ 	unsigned int expected_buffers;
+ };
+@@ -90,8 +92,21 @@
+ 	do {
+ 		ret = read(stream->startup_fd, &expirations, sizeof(expirations));
+ 	} while (ret < 0 && errno == EINTR);
+-	if (ret == sizeof(expirations) && stream->vpu_active && !stream->sink_started)
++	if (ret != sizeof(expirations) || !stream->vpu_active)
++		return;
++	if (!stream->sink_started)
+ 		uvc_stream_vpu_fail(stream, "startup timeout (10 seconds)", -ETIMEDOUT);
++	else if (stream->watch_progress)
++		uvc_stream_vpu_fail(stream, "USB frame progress timeout (3 seconds)", -ETIMEDOUT);
++}
++
++static void uvc_stream_vpu_watch_progress(struct uvc_stream *stream)
++{
++	struct itimerspec timeout = { .it_value = { .tv_sec = 3 } };
++
++	if (stream->watch_progress &&
++	    timerfd_settime(stream->startup_fd, 0, &timeout, NULL) < 0)
++		uvc_stream_vpu_fail(stream, "arm frame progress timer", -errno);
+ }
+ 
+ static void uvc_stream_vpu_source_process(struct uvc_stream *stream,
+@@ -131,6 +146,7 @@
+ 	}
+ 	stream->sink_watched = 1;
+ 	uvc_stream_vpu_disarm_timer(stream);
++	uvc_stream_vpu_watch_progress(stream);
+ }
+ 
+ static void uvc_stream_source_process(void *d,
+@@ -364,6 +380,8 @@
+ 		uvc_stream_vpu_fail(stream, "USB dequeue", ret < 0 ? ret : -EIO);
+ 		return;
+ 	}
++	stream->delivered++;
++	uvc_stream_vpu_watch_progress(stream);
+ 	ret = video_source_queue_buffer(stream->src, &buf);
+ 	if (ret < 0)
+ 		uvc_stream_vpu_fail(stream, "source queue", ret);
+@@ -408,6 +426,7 @@
+ 		return 0;
+ 	stream->vpu_failed = 0;
+ 	stream->primed_count = 0;
++	stream->delivered = 0;
+ 	if (sink->fd < 0 || sink->fd >= FD_SETSIZE) {
+ 		ret = -EMFILE;
+ 		goto error;
+@@ -475,6 +494,8 @@
+ 		stream->sink_watched = 0;
+ 	}
+ 	if (stream->sink_started) {
++		if (stream->watch_progress)
++			fprintf(stderr, "VPU stream: USB buffers delivered=%lu\n", stream->delivered);
+ 		v4l2_stream_off(sink);
+ 		stream->sink_started = 0;
+ 	}
+@@ -618,11 +639,11 @@
+ 	free(stream);
+ }
+ 
+-void uvc_stream_init_uvc(struct uvc_stream *stream,
++int uvc_stream_init_uvc(struct uvc_stream *stream,
+ 			 struct uvc_function_config *fc)
+ {
+ 	uvc_set_config(stream->uvc, fc);
+-	uvc_events_init(stream->uvc, stream->events);
++	return uvc_events_init(stream->uvc, stream->events);
+ }
+ 
+ void uvc_stream_set_event_handler(struct uvc_stream *stream,
+@@ -631,6 +652,16 @@
+ 	stream->events = events;
+ }
+ 
++void uvc_stream_set_mjpeg_overhead(struct uvc_stream *stream, unsigned int bytes)
++{
++	uvc_set_mjpeg_overhead(stream->uvc, bytes);
++}
++
++void uvc_stream_watch_progress(struct uvc_stream *stream)
++{
++	stream->watch_progress = 1;
++}
++
+ void uvc_stream_set_video_source(struct uvc_stream *stream,
+ 				 struct video_source *src)
+ {
+--- a/src/main.c
++++ b/src/main.c
+@@ -216,7 +216,11 @@
+ 
+ 	uvc_stream_set_event_handler(stream, &events);
+ 	uvc_stream_set_video_source(stream, src);
+-	uvc_stream_init_uvc(stream, fc);
++	if (uvc_stream_init_uvc(stream, fc) < 0) {
++		fprintf(stderr, "Failed to subscribe to UVC events\n");
++		ret = 1;
++		goto done;
++	}
+ 
+ 	/* Main capture loop */
+ 	events_loop(&events);
+--- a/lib/vpu-source.c
++++ b/lib/vpu-source.c
+@@ -46,6 +46,12 @@
+ #include "uvc.h"
+ #include "stream.h"
+ 
++struct vpu_packet {
++	AVPacket *packet;
++	size_t extra_size;
++	uint8_t extra[VPU_PACKET_EXTRA_MAX];
++};
++
+ struct vpu_source {
+ 	struct video_source src;
+ 
+@@ -69,7 +75,7 @@
+ 	int event_watched;
+ 
+ 	/* Encoded packet queue (circular buffer) */
+-	AVPacket **packet_queue;
++	struct vpu_packet *packet_queue;
+ 	int packet_queue_size;
+ 	int packet_queue_capacity;
+ 	int packet_queue_head;
+@@ -99,6 +105,11 @@
+ 	int set_width;
+ 	int set_height;
+ 	uint32_t max_frame_size;
++
++	const struct vpu_source_hooks *hooks;
++	void *hook_context;
++	int probing;
++	int probe_ok;
+ };
+ 
+ #define to_vpu_source(s) container_of(s, struct vpu_source, src)
+@@ -243,6 +254,7 @@
+ static int queue_encoded_packet(struct vpu_source *src, AVPacket *pkt)
+ {
+ 	AVPacket *encoded_pkt = av_packet_alloc();
++	struct vpu_packet *entry;
+ 
+ 	if (!encoded_pkt)
+ 		return -ENOMEM;
+@@ -260,7 +272,12 @@
+ 		return -ECANCELED;
+ 	}
+ 
+-	src->packet_queue[src->packet_queue_tail] = encoded_pkt;
++	entry = &src->packet_queue[src->packet_queue_tail];
++	entry->packet = encoded_pkt;
++	entry->extra_size = 0;
++	if (src->hooks && src->hooks->packet_extra)
++		entry->extra_size = src->hooks->packet_extra(src->hook_context,
++							    encoded_pkt->pts, entry->extra);
+ 	src->packet_queue_tail = (src->packet_queue_tail + 1) % src->packet_queue_capacity;
+ 	src->packet_queue_size++;
+ 	pthread_mutex_unlock(&src->packet_mutex);
+@@ -274,6 +291,9 @@
+ 	while (src->pending_count) {
+ 		struct video_buffer buf;
+ 		AVPacket *pkt;
++		uint8_t extra[VPU_PACKET_EXTRA_MAX];
++		size_t bytes = 0, extra_size = 0;
++		struct vpu_packet *entry;
+ 		int error = atomic_load(&src->worker_error);
+ 
+ 		if (error)
+@@ -283,8 +303,13 @@
+ 			pthread_mutex_unlock(&src->packet_mutex);
+ 			break;
+ 		}
+-		pkt = src->packet_queue[src->packet_queue_head];
+-		src->packet_queue[src->packet_queue_head] = NULL;
++		entry = &src->packet_queue[src->packet_queue_head];
++		pkt = entry->packet;
++		entry->packet = NULL;
++		if (entry->extra_size && entry->extra_size <= sizeof(extra)) {
++			extra_size = entry->extra_size;
++			memcpy(extra, entry->extra, extra_size);
++		}
+ 		src->packet_queue_head = (src->packet_queue_head + 1) % src->packet_queue_capacity;
+ 		src->packet_queue_size--;
+ 		pthread_cond_signal(&src->packet_cond);
+@@ -298,8 +323,14 @@
+ 			return -EMSGSIZE;
+ 		}
+ 
+-		memcpy(buf.mem, pkt->data, pkt->size);
+-		buf.bytesused = pkt->size;
++		if (extra_size && src->hooks->copy_packet)
++			bytes = src->hooks->copy_packet(buf.mem, buf.size, pkt->data,
++						       pkt->size, extra, extra_size);
++		if (!bytes || bytes > buf.size) {
++			memcpy(buf.mem, pkt->data, pkt->size);
++			bytes = pkt->size;
++		}
++		buf.bytesused = bytes;
+ 		buf.timestamp.tv_sec = pkt->pts / 1000000;
+ 		buf.timestamp.tv_usec = pkt->pts % 1000000;
+ 		av_packet_free(&pkt);
+@@ -480,6 +511,8 @@
+ 	if (ret < 0)
+ 		goto done;
+ 
++	if (src->hooks && src->hooks->start)
++		src->hooks->start(src->hook_context, src->set_width, src->set_height);
+ 	start_us = av_gettime_relative();
+ 	while (!atomic_load(&src->stop_flag)) {
+ 		int cam_width = src->fmt_ctx->streams[0]->codecpar->width;
+@@ -516,11 +549,20 @@
+ 			next_frame_us += frame_interval_us;
+ 		}
+ 
++		if (!raw_pkt->data || raw_pkt->size <= 0 ||
++		    cam_width != src->set_width || cam_height != src->set_height ||
++		    (uint64_t)raw_pkt->size < (uint64_t)cam_width * cam_height * 3 / 2) {
++			ret = -EINVAL;
++			break;
++		}
+ 		src->frame->data[0] = raw_pkt->data;
+ 		src->frame->linesize[0] = cam_width;
+ 		src->frame->data[1] = raw_pkt->data + cam_width * cam_height;
+ 		src->frame->linesize[1] = cam_width;
+ 		src->frame->pts = now_us;
++		if (src->hooks && src->hooks->frame)
++			src->hooks->frame(src->hook_context, src->frame->data[0],
++					  src->frame->data[1], cam_width, cam_height, now_us);
+ 
+ 		ret = avcodec_send_frame(src->codec_ctx, src->frame);
+ 		if (ret < 0)
+@@ -531,6 +573,13 @@
+ 				break;
+ 			if (ret < 0)
+ 				goto done;
++			if (src->probing) {
++				src->probe_ok = src->pkt->size >= 4 &&
++					src->pkt->data[0] == 0xff && src->pkt->data[1] == 0xd8 &&
++					src->pkt->data[src->pkt->size - 2] == 0xff &&
++					src->pkt->data[src->pkt->size - 1] == 0xd9;
++				goto done;
++			}
+ 			encoded_frames++;
+ 			ret = queue_encoded_packet(src, src->pkt);
+ 			if (ret < 0)
+@@ -541,15 +590,39 @@
+ 
+ done:
+ 	av_packet_free(&raw_pkt);
+-	if (src->gc2093 && start_us)
+-		fprintf(stderr, "GC2093 UVC %dx%d@%d elapsed_us=%" PRId64
++	if ((src->gc2093 || src->hooks) && start_us)
++		fprintf(stderr, "%s UVC %dx%d@%d elapsed_us=%" PRId64
+ 			" raw=%" PRIu64 " skipped=%" PRIu64 " encoded=%" PRIu64 "\n",
++			src->gc2093 ? "GC2093" : "IMX335",
+ 			src->set_width, src->set_height, src->frame_rate,
+ 			av_gettime_relative() - start_us, raw_frames, skipped_frames,
+ 			encoded_frames);
+ 	if (!atomic_load(&src->stop_flag))
+ 		vpu_source_fail(src, ret);
+ 	return NULL;
++}
++
++void vpu_source_set_hooks(struct video_source *s,
++			  const struct vpu_source_hooks *hooks, void *context)
++{
++	struct vpu_source *src = to_vpu_source(s);
++
++	src->hooks = hooks;
++	src->hook_context = context;
++}
++
++/* Call in a disposable process with a startup timeout. The vendor encoder
++ * can block inside poll if faulty hardware does not return a frame. */
++int vpu_source_probe(struct video_source *s)
++{
++	struct vpu_source *src = to_vpu_source(s);
++
++	src->probing = 1;
++	src->set_width = src->gc2093 ? 1920 : 2592;
++	src->set_height = src->gc2093 ? 1080 : 1944;
++	src->frame_rate = src->gc2093 ? 60 : 30;
++	vpu_thread(src);
++	return src->probe_ok ? 0 : -EIO;
+ }
+ 
+ static int vpu_source_stream_off(struct video_source *s);
+@@ -656,7 +729,7 @@
+ {
+ 	/* The worker has been joined before the queue storage can be cleared. */
+ 	for (int i = 0; i < src->packet_queue_capacity; i++)
+-		av_packet_free(&src->packet_queue[i]);
++		av_packet_free(&src->packet_queue[i].packet);
+ 	src->packet_queue_size = 0;
+ 	src->packet_queue_head = 0;
+ 	src->packet_queue_tail = 0;
+@@ -828,7 +901,7 @@
+ 	return &src->src;
+ }
+ 
+-void vpu_source_init(struct video_source *s, struct events *events)
++int vpu_source_init(struct video_source *s, struct events *events)
+ {
+ 	struct vpu_source *src = to_vpu_source(s);
+ 
+@@ -839,4 +912,5 @@
+ 	src->event_watched = FD_ISSET(src->event_fd, &events->rfds);
+ 	if (!src->event_watched)
+ 		fprintf(stderr, "vpu-source: failed to watch encoder notifications\n");
+-}
++	return src->event_watched ? 0 : -ENOMEM;
++}

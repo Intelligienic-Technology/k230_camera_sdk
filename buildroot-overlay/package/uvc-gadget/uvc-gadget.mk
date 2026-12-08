@@ -7,6 +7,7 @@
 UVC_GADGET_VERSION = 04c18aa6c4a7017957e2dfe88c3ff7ef34a1b3a0
 UVC_GADGET_SITE = https://gitlab.freedesktop.org/camera/uvc-gadget.git
 UVC_GADGET_SITE_METHOD = git
+UVC_GADGET_INSTALL_STAGING = YES
 UVC_GADGET_LICENSE = GPL-2.0+
 UVC_GADGET_LICENSE_FILES = LICENSE
 
@@ -47,7 +48,7 @@ define UVC_GADGET_BUILD_DEB
 
 	# 写 control 文件
 	echo "Package: k230-uvc-gadtet"        >  $(@D)/deb/DEBIAN/control
-	echo "Version: 1.0"              			>> $(@D)/deb/DEBIAN/control
+	echo "Version: 1.2"              			>> $(@D)/deb/DEBIAN/control
 	echo "Section: base"             			>> $(@D)/deb/DEBIAN/control
 	echo "Priority: optional"        			>> $(@D)/deb/DEBIAN/control
 	echo "Architecture: riscv64"     			>> $(@D)/deb/DEBIAN/control

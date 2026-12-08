@@ -16,8 +16,8 @@ CAMERA_DEB = VVCAM_PACKAGE / "deb-camera"
 WAIT_FOR_ISP = CAMERA_DEB / "etc/vvcam/wait-for-isp.sh"
 SYSTEM_UNITS = Path("etc/systemd/system")
 DISTRIBUTION_SCRIPT = REPO_ROOT / "buildroot-overlay/board/canaan/k230-soc/distribution/distribution.sh"
-CAMERA_PROFILE = "k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig"
-GC2093_PROFILE = "k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig"
+CAMERA_PROFILE = "k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig"
+GC2093_PROFILE = "k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig"
 
 
 class Gc2093TimingTests(unittest.TestCase):
@@ -134,6 +134,45 @@ class VvcamReadinessTests(unittest.TestCase):
 
 
 class VvcamBootTests(unittest.TestCase):
+    def test_distribution_enables_aiuvc_only_for_camera_profiles(self):
+        for distro in ("debian", "ubuntu"):
+            for profile in (CAMERA_PROFILE, GC2093_PROFILE, "k230_canmv_defconfig"):
+                with self.subTest(distro=distro, profile=profile), tempfile.TemporaryDirectory() as workspace:
+                    workspace = Path(workspace)
+                    tools = workspace / "tools"
+                    tools.mkdir()
+                    shutil.copy(REPO_ROOT / "tools/camera-profile.sh", tools)
+                    build_dir = workspace / "output" / profile
+                    build_dir.mkdir(parents=True)
+                    root = workspace / "rootfs"
+                    shutil.copytree(CAMERA_DEB / "etc", root / "etc")
+                    unit = root / "usr/lib/systemd/system/k230-aiuvc.service"
+                    unit.parent.mkdir(parents=True)
+                    shutil.copy(OVERLAY / "package/k230_aiuvc/files/k230-aiuvc.service", unit)
+                    subprocess.run(
+                        ["bash", "-c", r'''
+dist_script="$1"
+shift
+source <(sed '/^# Main execution/,$d' "$dist_script")
+configure_vvcam_boot "$3"
+configure_vvcam_boot "$3"
+''', "test", str(DISTRIBUTION_SCRIPT), distro, str(build_dir), str(root)],
+                        check=True, capture_output=True, text=True, timeout=5,
+                    )
+                    units = root / SYSTEM_UNITS
+                    link = units / "multi-user.target.wants/k230-aiuvc.service"
+                    if profile in (CAMERA_PROFILE, GC2093_PROFILE):
+                        self.assertTrue(link.is_symlink())
+                        self.assertEqual(link.resolve(strict=True), unit)
+                        self.assertIn("WantedBy=multi-user.target\n", unit.read_text())
+                        driver = units / "multi-user.target.wants/vvcam-drivers.service"
+                        self.assertEqual(driver.resolve(strict=True), units / "vvcam-drivers.service")
+                        self.assertFalse((units / "basic.target.wants/vvcam.service").is_symlink())
+                    else:
+                        self.assertFalse(link.is_symlink())
+                        self.assertEqual(os.readlink(units / "basic.target.wants/vvcam.service"),
+                                         "/etc/systemd/system/vvcam.service")
+
     def test_configure_enables_drivers_and_removes_old_boot_links(self):
         for has_legacy_unit in (False, True):
             with self.subTest(has_legacy_unit=has_legacy_unit), tempfile.TemporaryDirectory() as root:
@@ -264,7 +303,8 @@ package/install:
             archives = workspace / "archives"
             remote_archives = archives / "remote_deb"
             remote_archives.mkdir(parents=True)
-            for package in ("k230-vvcam", "k230-camera", "k230-uvc-gadtet", "k230-opencv4", "test-unrelated"):
+            camera_packages = ("k230-vvcam", "k230-camera", "k230-uvc-gadtet", "k230-ai-models", "k230-aiuvc")
+            for package in (*camera_packages, "k230-opencv4", "test-unrelated"):
                 for source, version, parent in (("local", "2", archives), ("remote", "1", remote_archives)):
                     tree = workspace / f"{package}-{source}"
                     (tree / "DEBIAN").mkdir(parents=True)
@@ -280,11 +320,11 @@ package/install:
                                    check=True, capture_output=True)
 
             scenarios = (
-                ("debian", CAMERA_PROFILE, ("local", "remote"), 6),
-                ("ubuntu", CAMERA_PROFILE, ("local", "local"), 5),
-                ("debian", GC2093_PROFILE, ("local", "remote"), 6),
-                ("ubuntu", GC2093_PROFILE, ("local", "local"), 5),
-                ("debian", "k230_canmv_defconfig", ("remote", "remote"), 9),
+                ("debian", CAMERA_PROFILE, ("local", "remote"), 8),
+                ("ubuntu", CAMERA_PROFILE, ("local", "local"), 7),
+                ("debian", GC2093_PROFILE, ("local", "remote"), 8),
+                ("ubuntu", GC2093_PROFILE, ("local", "local"), 7),
+                ("debian", "k230_canmv_defconfig", ("remote", "remote"), 13),
             )
             for distro, profile, expected, extraction_count in scenarios:
                 with self.subTest(distro=distro, profile=profile):
@@ -310,7 +350,7 @@ extract_distribution_debs "$1" "$3"
                         check=True, capture_output=True, text=True,
                     )
                     installed = rootfs / "test"
-                    for package in ("k230-vvcam", "k230-camera", "k230-uvc-gadtet"):
+                    for package in camera_packages:
                         self.assertEqual((installed / package).read_text(), expected[0])
                     for package in ("k230-opencv4", "test-unrelated"):
                         self.assertEqual((installed / package).read_text(), expected[1])

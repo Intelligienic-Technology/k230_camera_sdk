@@ -1,0 +1,175 @@
+Subject: [PATCH] uvc: dispatch the optional AIUVC control mailbox
+
+--- a/include/uvcgadget/stream.h
++++ b/include/uvcgadget/stream.h
+@@ -9,6 +9,14 @@
+ 
+ #ifndef __STREAM_H__
+ #define __STREAM_H__
++
++#include <stdint.h>
++
++/* AIUVC control mailbox. Called by the USB event loop on each complete SET. */
++#define UVC_AI_CONTROL_SIZE 60
++typedef void (*uvc_ai_exchange_fn)(void *context,
++                                  const uint8_t request[UVC_AI_CONTROL_SIZE],
++                                  uint8_t reply[UVC_AI_CONTROL_SIZE]);
+ 
+ struct events;
+ struct uvc_function_config;
+@@ -63,6 +71,9 @@
+ 
+ /* Recover a supervised camera if USB stops consuming an active MJPEG stream. */
+ void uvc_stream_watch_progress(struct uvc_stream *stream);
++
++void uvc_stream_set_ai_control(struct uvc_stream *stream,
++                               uvc_ai_exchange_fn exchange, void *context);
+ 
+ /* Match the extra MJPEG capacity already configured in the USB descriptors. */
+ void uvc_stream_set_mjpeg_overhead(struct uvc_stream *stream, unsigned int bytes);
+--- a/lib/uvc.h
++++ b/lib/uvc.h
+@@ -10,6 +10,8 @@
+ #ifndef __UVC_H__
+ #define __UVC_H__
+ 
++#include "stream.h"
++
+ struct events;
+ struct v4l2_device;
+ struct uvc_device;
+@@ -18,6 +20,8 @@
+ 
+ struct uvc_device *uvc_open(const char *devname, struct uvc_stream *stream);
+ void uvc_close(struct uvc_device *dev);
++void uvc_set_ai_control(struct uvc_device *dev, uvc_ai_exchange_fn exchange,
++                        void *context);
+ void uvc_set_mjpeg_overhead(struct uvc_device *dev, unsigned int bytes);
+ int uvc_events_init(struct uvc_device *dev, struct events *events);
+ void uvc_set_config(struct uvc_device *dev, struct uvc_function_config *fc);
+--- a/lib/stream.c
++++ b/lib/stream.c
+@@ -657,6 +657,12 @@
+ 	uvc_set_mjpeg_overhead(stream->uvc, bytes);
+ }
+ 
++void uvc_stream_set_ai_control(struct uvc_stream *stream,
++                               uvc_ai_exchange_fn exchange, void *context)
++{
++	uvc_set_ai_control(stream->uvc, exchange, context);
++}
++
+ void uvc_stream_watch_progress(struct uvc_stream *stream)
+ {
+ 	stream->watch_progress = 1;
+--- a/lib/uvc.c
++++ b/lib/uvc.c
+@@ -35,6 +35,10 @@
+ 	struct uvc_streaming_control commit;
+ 
+ 	int control;
++	int ai_set_pending;
++	uvc_ai_exchange_fn ai_exchange;
++	void *ai_context;
++	uint8_t ai_reply[UVC_AI_CONTROL_SIZE];
+ 
+ 	int commit_applied;
+ 	int gc2093;
+@@ -192,6 +196,66 @@
+ 	(void)resp;
+ }
+ 
++/* Unit 4 is allocated by configfs immediately after the three default units. */
++#define AI_EXTENSION_UNIT 4
++#define AI_MAILBOX_SELECTOR 1
++static const uint8_t ai_default[UVC_AI_CONTROL_SIZE] = { 1, 1, 0, 0, 1 };
++
++void uvc_set_ai_control(struct uvc_device *dev, uvc_ai_exchange_fn exchange,
++                        void *context)
++{
++	dev->ai_context = context;
++	dev->ai_exchange = exchange;
++	dev->ai_set_pending = 0;
++	if (exchange)
++		exchange(context, ai_default, dev->ai_reply);
++}
++
++static void
++uvc_ai_setup(struct uvc_device *dev, const struct usb_ctrlrequest *ctrl,
++             struct uvc_request_data *resp)
++{
++	unsigned int size = sizeof(dev->ai_reply);
++	int input = ctrl->bRequestType & USB_DIR_IN;
++
++	if (!dev->ai_exchange || ctrl->wValue != (AI_MAILBOX_SELECTOR << 8) ||
++	    !!input != !!(ctrl->bRequest & USB_DIR_IN))
++		return;
++
++	switch (ctrl->bRequest) {
++	case UVC_GET_INFO:
++		resp->data[0] = 3;
++		size = 1;
++		break;
++	case UVC_GET_LEN:
++		resp->data[0] = size;
++		resp->data[1] = 0;
++		size = 2;
++		break;
++	case UVC_GET_CUR:
++		memcpy(resp->data, dev->ai_reply, size);
++		break;
++	case UVC_SET_CUR:
++		if (ctrl->wLength != size)
++			return;
++		dev->ai_set_pending = 1;
++		break;
++	case UVC_GET_DEF:
++		memcpy(resp->data, ai_default, size);
++		break;
++	case UVC_GET_MIN:
++	case UVC_GET_RES:
++		memset(resp->data, 0, size);
++		break;
++	case UVC_GET_MAX:
++		memset(resp->data, 0xff, size);
++		break;
++	default:
++		return;
++	}
++	resp->length = ctrl->wLength < size ? ctrl->wLength : size;
++}
++
+ static void
+ uvc_events_process_control(struct uvc_device *dev, uint8_t req, uint8_t cs, uint8_t len,
+ 			   struct uvc_request_data *resp)
+@@ -282,6 +346,14 @@
+ 			 struct uvc_request_data *resp)
+ {
+ 	dev->control = 0;
++	dev->ai_set_pending = 0;
++	if ((ctrl->bRequestType & (USB_TYPE_MASK | USB_RECIP_MASK)) ==
++	    (USB_TYPE_CLASS | USB_RECIP_INTERFACE) &&
++	    (ctrl->wIndex & 0xff) == dev->fc->control.intf.bInterfaceNumber &&
++	    (ctrl->wIndex >> 8) == AI_EXTENSION_UNIT) {
++		uvc_ai_setup(dev, ctrl, resp);
++		return;
++	}
+ 
+ 	printf("bRequestType %02x bRequest %02x wValue %04x wIndex %04x "
+ 		"wLength %04x\n", ctrl->bRequestType, ctrl->bRequest,
+@@ -355,6 +427,15 @@
+ 		(const struct uvc_streaming_control *)&data->data;
+ 	struct uvc_streaming_control commit;
+ 	struct uvc_streaming_control *target;
++
++	if (dev->ai_set_pending) {
++		dev->ai_set_pending = 0;
++		if (data->length == (int)sizeof(dev->ai_reply))
++			dev->ai_exchange(dev->ai_context, data->data, dev->ai_reply);
++		else
++			memset(dev->ai_reply, 0, sizeof(dev->ai_reply));
++		return;
++	}
+ 
+ 	switch (dev->control) {
+ 	case UVC_VS_PROBE_CONTROL:

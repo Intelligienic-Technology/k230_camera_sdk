@@ -2,8 +2,8 @@
 # Helpers shared by the camera release profile build hooks.
 camera_is_profile() {
     case "$(basename "$1")" in
-        k230_canmv_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig|\
-        k230_canmv_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig) return 0 ;;
+        k230_EC2K230K1AI_MCM5M30M12F3_uvc_defconfig|\
+        k230_EC2K230K1AI_MCM2M60M12F2_uvc_defconfig) return 0 ;;
         *) return 1 ;;
     esac
 }

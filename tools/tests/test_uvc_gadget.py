@@ -27,8 +27,10 @@ if name == "mkdir":
             for d in ("functions", "configs", "strings"): (p/d).mkdir()
             (p/"UDC").touch()
         if p.name == "uvc.usb0":
-            for d in ("streaming/mjpeg", "streaming/header", "streaming/class/fs", "streaming/class/hs", "streaming/class/ss", "control/header", "control/class/fs", "control/class/ss"):
+            for d in ("streaming/mjpeg", "streaming/header", "streaming/class/fs", "streaming/class/hs", "streaming/class/ss", "control/header", "control/class/fs", "control/class/ss", "control/extensions", "control/terminal/output/default"):
                 (p/d).mkdir(parents=True, exist_ok=True)
+            (p/"control/terminal/output/default/bSourceID").write_text("2\n")
+        if p.name == "aiuvc": (p/"bUnitID").write_text("4\n")
         if p.name == "c.1": (p/"strings").mkdir(exist_ok=True)
 elif name == "rmdir":
     p = pathlib.Path(args[0])
@@ -36,7 +38,7 @@ elif name == "rmdir":
     # Refuse to remove a configfs object with user-created children or links.
     for child in p.rglob("*"):
         if child.is_symlink(): sys.exit(1)
-        if child.is_dir() and child.name not in ("functions", "configs", "strings", "streaming", "mjpeg", "header", "class", "fs", "hs", "ss", "control"):
+        if child.is_dir() and child.name not in ("functions", "configs", "strings", "streaming", "mjpeg", "header", "class", "fs", "hs", "ss", "control", "extensions", "terminal", "output", "default"):
             sys.exit(1)
     shutil.rmtree(p)
 elif name == "sleep":
@@ -75,8 +77,23 @@ class LifecycleTest(unittest.TestCase):
         self.env = dict(os.environ, PATH=f'{self.bin}:' + os.environ["PATH"], LOG=str(self.root / "log"), DRIVER=str(self.driver))
         self.gadget = self.config / "usb_gadget/uvc_g1"
 
-    def run_action(self, action, **env):
-        return subprocess.run(["sh", str(self.script), action], env=dict(self.env, **env), capture_output=True, text=True)
+    def run_action(self, action, *args, **env):
+        return subprocess.run(["sh", str(self.script), action, *args], env=dict(self.env, **env), capture_output=True, text=True)
+
+    def test_aiuvc_descriptor_and_cleanup(self):
+        result = self.run_action("start-managed", "aiuvc-metadata")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        control = self.gadget / "functions/uvc.usb0/control"
+        xu = control / "extensions/aiuvc"
+        self.assertEqual((xu / "guidExtensionCode").read_bytes(),
+                         bytes.fromhex("a4b1b73c782f6c4e9b8c54aa8371ce20"))
+        for name, value in (("bNumControls", 1), ("bmControls", 1), ("baSourceID", 2)):
+            self.assertEqual(int((xu / name).read_text()), value)
+        self.assertEqual(int((control / "terminal/output/default/bSourceID").read_text()), 4)
+        self.assertEqual(self.run_action("cleanup").returncode, 0)
+        self.assertEqual(self.run_action("start-managed").returncode, 0)
+        self.assertFalse(xu.exists())
+        self.assertEqual(int((control / "terminal/output/default/bSourceID").read_text()), 2)
 
     def test_cycles_and_existing_gadget(self):
         for _ in range(2):

@@ -23,6 +23,7 @@ __pycache__/
 
 # Local development environments, caches, and editor temporary files
 /.venv/
+/.venv-host-preview/
 /venv/
 .pytest_cache/
 *.pyc

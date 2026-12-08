@@ -1,0 +1,10 @@
+config BR2_PACKAGE_K230_AI_INFERENCE
+	bool "K230 object detection library"
+	depends on BR2_riscv && BR2_ARCH_IS_64
+	depends on BR2_INSTALL_LIBSTDCPP
+	select BR2_PACKAGE_GSL_LITE
+	select BR2_PACKAGE_LIBMMZ
+	select BR2_PACKAGE_LIBNNCASE
+	help
+	  Build the K230 object detection library and stage its C++ API for
+	  use by other applications.

@@ -1,0 +1,19 @@
+[Unit]
+Description=K230 USB AI camera
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/k230_aiuvc --config /etc/k230/aiuvc.json
+Restart=on-failure
+RestartSec=3s
+RestartPreventExitStatus=2
+SuccessExitStatus=130 143
+TimeoutStartSec=40s
+TimeoutStopSec=45s
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

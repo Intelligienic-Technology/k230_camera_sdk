@@ -1,0 +1,4 @@
+config BR2_PACKAGE_K230_AI_MODELS
+	bool "K230 object detection models"
+	help
+	  Install the K230 YOLO model catalog and its models and labels.

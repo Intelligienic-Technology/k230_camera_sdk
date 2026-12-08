@@ -10,7 +10,7 @@ HELPER=/root/app/uvc-gadget/uvc-gadget.sh
 ISP_SERVICE=vvcam-isp.service
 ADB_SCRIPT=/etc/vvcam/S41adb_mtp
 [ -x "$ADB_SCRIPT" ] || ADB_SCRIPT=/etc/init.d/S41adb_mtp
-uvc_pid= lcd_pid= setup_attempted=0 adb_active=0 restore_adb=0 isp_invocation= cleaning=0
+uvc_pid= lcd_pid= setup_attempted=0 adb_active=0 restore_adb=0 isp_invocation= cleaning=0 uvc_stop_checks=20
 
 fail() { echo "k230-camera: $*" >&2; return 1; }
 
@@ -110,10 +110,10 @@ check_usb() {
 }
 
 stop_group() {
-    local pid=$1 i
+    local pid=$1 checks=${2:-20} i
     [ -n "$pid" ] || return 0
     kill -TERM -- "-$pid" 2>/dev/null || :
-    for ((i=0; i<20; i++)); do
+    for ((i=0; i<checks; i++)); do
         kill -0 -- "-$pid" 2>/dev/null || break
         sleep 0.1 9>&-
     done
@@ -126,7 +126,7 @@ cleanup() {
     [ "$cleaning" = 0 ] || return
     cleaning=1
     trap '' INT TERM
-    stop_group "$uvc_pid"
+    stop_group "$uvc_pid" "$uvc_stop_checks"
     stop_group "$lcd_pid"
     if [ "$setup_attempted" = 1 ]; then
         timeout -k 2 15 "$HELPER" cleanup 9>&- >>"$RUN_DIR/gadget.log" 2>&1 || echo 'k230-camera: gadget cleanup failed' >&2
@@ -154,7 +154,15 @@ cleanup() {
 }
 
 main() {
-    local lcd=1 arg i bound setup_status
+    local lcd=1 arg i bound setup_status ai_config= extra= uvc_status=
+    if [ "${1:-}" = --aiuvc-managed ]; then
+        [ "$#" = 3 ] && [ -n "$2" ] || return 2
+        ai_config=$2
+        extra=$3
+        uvc_stop_checks=50
+        lcd=0
+        set --
+    fi
     for arg in "$@"; do
         case "$arg" in
             --help) echo 'Usage: k230-camera [--no-lcd] [--help]'; return 0 ;;
@@ -172,6 +180,10 @@ main() {
     start_isp || return 1
     [ -c "$VIDEO_UVC" ] || { fail "$VIDEO_UVC is unavailable"; return 1; }
     check_usb || return 1
+    if [ -n "$ai_config" ]; then
+        timeout -k 2 8 /usr/bin/k230_aiuvc --probe 9>&- ||
+            { fail 'AIUVC sensor/encoder readiness probe failed'; return 1; }
+    fi
     if [ "$adb_active" = 1 ]; then
         restore_adb=1
         timeout -k 2 15 "$ADB_SCRIPT" stop 9>&- >>"$RUN_DIR/gadget.log" 2>&1 || { fail 'ADB/MTP stop failed'; return 1; }
@@ -183,13 +195,20 @@ main() {
         [ -z "$bound" ] || { fail 'ADB/MTP gadget did not release the controller'; return 1; }
     fi
     setup_attempted=1
-    timeout -k 2 30 "$HELPER" start-managed 9>&- >>"$RUN_DIR/gadget.log" 2>&1
+    timeout -k 2 30 "$HELPER" start-managed ${extra:+"$extra"} 9>&- >>"$RUN_DIR/gadget.log" 2>&1
     setup_status=$?
     if [ "$setup_status" -ne 0 ]; then
         # Status 75 means the helper did not acquire ownership of the gadget.
         [ "$setup_status" -ne 75 ] || setup_attempted=0
         fail 'gadget setup failed'
         return 1
+    fi
+    if [ -n "$ai_config" ]; then
+        setsid /usr/bin/k230_aiuvc --run-managed "$ai_config" 9>&- &
+        uvc_pid=$!
+        wait "$uvc_pid"
+        uvc_status=$?
+        return "$uvc_status"
     fi
     echo "k230-camera: logs: $RUN_DIR/{uvc,lcd,gadget}.log" >&2
     if [ "$lcd" = 1 ]; then
